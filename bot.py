@@ -947,4 +947,4 @@ async def on_command_error(
 # ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    bot.run(TOKEN, log_handler
+    bot.run(TOKEN, log_handler=None)
