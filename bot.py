@@ -1,19 +1,3 @@
-@is_bot_owner()
-async def setup_panel(ctx: commands.Context) -> None:
-    embed = make_embed(
-        "Malware Analysis & Reverse Engineering",
-        (
-            "Found a suspicious script, bot, or tool? You're welcome to submit it for review. 💜\n\n"
-            "**Pricing · BTC only**\n"
-            "୨୧ Basic check — `~0.00015 BTC` (15,000 sats)\n"
-            "୨୧ Standard check — `0.00030–0.00045 BTC`\n"
-            "୨୧ Heavy obfuscation — `0.00060+ BTC`\n\n"
-            "Please don't run suspicious files before they've been checked.\n"
-            "Use the button below to send a private review request."
-        ),
-        color=PURPLE,
-    )
-    embed.set_thumbnail(url=bot.user.display_avatar.url if bot.user else discord.Embed.Empty)
     await ctx.send(embed=embed, view=RequestView())
 
 
