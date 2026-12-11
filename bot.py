@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import discord
 from aiohttp import web
 from discord.ext import commands
+from ra_features import RAFeatures
 
 
 # ─────────────────────────────────────────────────────────────
@@ -238,6 +239,7 @@ class VexiBot(commands.Bot):
     async def setup_hook(self) -> None:
         state.load()
         self.add_view(RequestView())
+        await self.add_cog(RAFeatures(self))
 
         app = web.Application()
         app.router.add_get("/", health_check)
@@ -953,7 +955,8 @@ async def commands_list(ctx: commands.Context) -> None:
             "`!unhoneypot` — disable honeypot monitoring here\n"
             "`!rank [member]` — view a member's level\n"
             "`!leaderboard` — show the top 10 members\n"
-            "`!commands` — show this command directory"
+            "`!commands` — show this command directory\n"
+            "`!security_help` — all R.A. security and community tools"
         ),
         inline=False,
     )
