@@ -470,7 +470,7 @@ class BitcoinSetupView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="Configure Bitcoin panel", style=discord.ButtonStyle.primary, emoji="₿", custom_id="ra:bitcoin:setup")
+    @discord.ui.button(label="Configure Bitcoin panel", style=discord.ButtonStyle.primary, custom_id="ra:bitcoin:setup")
     async def configure(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if interaction.user.id != OWNER_ID:
             await interaction.response.send_message("Only the configured bot owner can configure payment panels.", ephemeral=True)
@@ -572,7 +572,7 @@ class BitcoinAddressBuyView(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="Buy", style=discord.ButtonStyle.primary, emoji="₿", custom_id="ra:bitcoin:buy")
+    @discord.ui.button(label="Buy", style=discord.ButtonStyle.primary, custom_id="ra:bitcoin:buy")
     async def buy(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if interaction.guild is None or interaction.message is None:
             await interaction.response.send_message("Use this Bitcoin panel inside its server.", ephemeral=True)

@@ -71,6 +71,10 @@ class BitcoinTargetTests(unittest.TestCase):
         self.assertTrue(TicketPanelView(None).is_persistent())
         self.assertTrue(TicketCloseView(None).is_persistent())
         self.assertTrue(BitcoinAddressBuyView(None).is_persistent())
+        setup_payload = json.dumps(BitcoinSetupView(None).to_components(), ensure_ascii=True)
+        buy_payload = json.dumps(BitcoinAddressBuyView(None).to_components(), ensure_ascii=True)
+        self.assertNotIn("emoji", setup_payload)
+        self.assertNotIn("emoji", buy_payload)
         link_view = BitcoinLinkBuyView("https://pay.example.test/")
         self.assertEqual(link_view.children[0].url, "https://pay.example.test/")
 
