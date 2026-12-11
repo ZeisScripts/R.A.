@@ -85,6 +85,7 @@ class BotState:
         self.blacklist: set[int] = set(INITIAL_BLACKLIST)
         self.whitelist: set[int] = set(INITIAL_WHITELIST)
         self.whitelist_only = INITIAL_WHITELIST_ONLY
+        self.honeypot_channels: set[int] = set()
         # Keys are "guild_id:user_id"; values store lifetime XP.
         self.levels: dict[str, int] = {}
         self._lock = asyncio.Lock()
@@ -103,6 +104,9 @@ class BotState:
             raw_levels = data.get("levels", {})
             if isinstance(raw_levels, dict):
                 self.levels = {str(k): max(0, int(v)) for k, v in raw_levels.items()}
+            raw_honeypots = data.get("honeypot_channels", [])
+            if isinstance(raw_honeypots, list):
+                self.honeypot_channels = {int(channel_id) for channel_id in raw_honeypots}
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             log.exception("Could not load state file %s: %s", self.path, exc)
             raise RuntimeError(
@@ -116,6 +120,7 @@ class BotState:
                 "whitelist": sorted(self.whitelist),
                 "whitelist_only": self.whitelist_only,
                 "levels": self.levels,
+                "honeypot_channels": sorted(self.honeypot_channels),
             }
             temporary_path = self.path.with_suffix(self.path.suffix + ".tmp")
 
@@ -410,6 +415,45 @@ async def on_message(message: discord.Message) -> None:
             log.exception("Could not delete a join system message.")
         return
 
+    # Honeypot channels silently remove non-owner messages and report the event privately.
+    if (
+        message.guild is not None
+        and message.channel.id in state.honeypot_channels
+        and not message.author.bot
+        and message.author.id != OWNER_ID
+    ):
+        try:
+            await message.delete()
+        except discord.Forbidden:
+            log.warning(
+                "Missing Manage Messages permission in honeypot channel %s.",
+                message.channel.id,
+            )
+        except discord.HTTPException:
+            log.exception("Could not delete a honeypot message.")
+
+        alert = make_embed(
+            "Honeypot Triggered",
+            "A member sent a message in a configured honeypot channel.",
+            color=WARNING,
+        )
+        add_user_details(alert, message.author)
+        alert.add_field(
+            name="Channel",
+            value=f"{message.channel.mention} ({message.channel.id})",
+            inline=False,
+        )
+        observed_text = message.content.strip()
+        if not observed_text:
+            observed_text = f"[No text; {len(message.attachments)} attachment(s)]"
+        alert.add_field(
+            name="Message",
+            value=discord.utils.escape_markdown(observed_text[:900]),
+            inline=False,
+        )
+        await send_log(alert)
+        return
+
     # Award XP to real members in servers. Bots and command messages do not earn XP.
     if (message.guild is not None and not message.author.bot
             and message.content.strip() and not message.content.startswith("!")):
@@ -652,6 +696,98 @@ async def whitelist_mode(ctx: commands.Context, mode: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────
+# ✦ Honeypot channel controls
+# ─────────────────────────────────────────────────────────────
+
+async def confirm_honeypot_change(
+    ctx: commands.Context,
+    *,
+    title: str,
+    description: str,
+) -> None:
+    """Confirm privately so the honeypot is not announced inside the bait channel."""
+    embed = make_embed(title, description, color=SUCCESS)
+    try:
+        await ctx.author.send(embed=embed)
+    except discord.Forbidden:
+        await ctx.send(embed=embed, delete_after=12)
+
+    try:
+        await ctx.message.add_reaction("✅")
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="honeypot")
+@commands.guild_only()
+async def honeypot(ctx: commands.Context) -> None:
+    """Turn the current text channel into a honeypot channel."""
+    channel = ctx.channel
+    if not isinstance(channel, discord.TextChannel):
+        await ctx.send("This command can only be used in a text channel.", delete_after=10)
+        return
+
+    if channel.id in state.honeypot_channels:
+        await confirm_honeypot_change(
+            ctx,
+            title="Honeypot Already Active",
+            description=f"{channel.mention} is already configured as a honeypot channel.",
+        )
+        return
+
+    state.honeypot_channels.add(channel.id)
+    await state.save()
+
+    # Remove the setup command from the channel when possible.
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+    await confirm_honeypot_change(
+        ctx,
+        title="Honeypot Enabled",
+        description=(
+            f"{channel.mention} is now a honeypot channel. Messages from non-owner members "
+            "will be deleted and reported to the configured private log channel. "
+            "No automatic bans or kicks are performed."
+        ),
+    )
+
+
+@bot.command(name="unhoneypot")
+@commands.guild_only()
+async def unhoneypot(ctx: commands.Context) -> None:
+    """Disable honeypot monitoring in the current text channel."""
+    channel = ctx.channel
+    if not isinstance(channel, discord.TextChannel):
+        await ctx.send("This command can only be used in a text channel.", delete_after=10)
+        return
+
+    if channel.id not in state.honeypot_channels:
+        await confirm_honeypot_change(
+            ctx,
+            title="No Honeypot Configured",
+            description=f"{channel.mention} is not currently a honeypot channel.",
+        )
+        return
+
+    state.honeypot_channels.discard(channel.id)
+    await state.save()
+
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+    await confirm_honeypot_change(
+        ctx,
+        title="Honeypot Disabled",
+        description=f"{channel.mention} is no longer monitored as a honeypot channel.",
+    )
+
+
+# ─────────────────────────────────────────────────────────────
 # ✦ Owner command directory + leveling commands
 # ─────────────────────────────────────────────────────────────
 
@@ -680,6 +816,8 @@ async def commands_list(ctx: commands.Context) -> None:
         name="✦ Server tools",
         value=(
             "`!setup_panel` — post analysis request panel\n"
+            "`!honeypot` — make this channel a honeypot\n"
+            "`!unhoneypot` — disable honeypot monitoring here\n"
             "`!rank [member]` — view a member's level\n"
             "`!leaderboard` — show the top 10 members\n"
             "`!commands` — show this command directory"
