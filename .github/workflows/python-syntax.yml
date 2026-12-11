@@ -1,4 +1,4 @@
-name: Python syntax and import check
+name: Python syntax, import, and unit tests
 
 on:
   push:
@@ -20,5 +20,10 @@ jobs:
         run: pip install -r requirements.txt
       - name: Compile bot modules
         run: python -m py_compile bot.py ra_features.py ra_advanced.py
-      - name: Import feature module
-        run: python -c "import ra_features, ra_advanced; print('R.A. feature modules loaded successfully')"
+      - name: Import bot and feature modules
+        env:
+          TOKEN: ci-import-only-token
+          OWNER_ID: "1"
+        run: python -c "import bot, ra_features, ra_advanced; print('R.A. bot and feature modules loaded successfully')"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v

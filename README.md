@@ -25,7 +25,7 @@ Recommended:
 | `DATA_FILE` | Existing bot state JSON file; defaults to `bot_data.json` |
 | `RA_DATA_FILE` | R.A. feature state JSON file; defaults to `ra_features.json` |
 | `RA_ADVANCED_DATA_FILE` | Advanced security and management state; defaults to `ra_advanced.json` |
-| `RA_STAFF_ROLE_ID` | Optional staff role that can view and close private support tickets |
+| `RA_STAFF_ROLE_ID` | Staff role that can view and close private support tickets; required to open tickets |
 | `RA_TICKET_CATEGORY_ID` | Optional category ID where R.A. creates support tickets |
 
 Optional community channels:
@@ -43,7 +43,7 @@ Optional welcome customization:
 - `GOODBYE_MESSAGE_TEMPLATE`: placeholders `{user}`, `{server}`, and `{member_count}`.
 - `WELCOME_IMAGE_URL` and `GOODBYE_IMAGE_URL`: optional HTTP(S) image URLs.
 
-For persistent deployments, put all three JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json`, `RA_DATA_FILE=/var/data/ra_features.json`, and `RA_ADVANCED_DATA_FILE=/var/data/ra_advanced.json`.
+For persistent deployments, put all three JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json`, `RA_DATA_FILE=/var/data/ra_features.json`, and `RA_ADVANCED_DATA_FILE=/var/data/ra_advanced.json`. Ticket mappings and named Bitcoin panels are added to the existing `ra_advanced.json` format; existing ticket IDs and other state are retained.
 
 ## Commands
 
@@ -126,11 +126,18 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 - `!staff_duty` — list members currently marked on duty.
 - `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
 - `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
+- `!ticket_close` — request closure of the current ticket; confirmation saves a transcript to `LOG_CHANNEL_ID` before deleting the channel.
+- `!setup_bitcoin` — post an owner-only setup workflow. Click its button to open a modal for a unique panel name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description.
+- `!edit_bitcoin <panel name>` — open the edit workflow for a saved panel in the current server. Panel names are matched case-insensitively after conversion to a safe slug.
 - `!autoreply_add keyword | response` / `!autoreply_remove keyword` — configure simple keyword replies.
 - `!schedule_message 30m #channel message` — schedule a message up to 30 days ahead.
 - `!poll 1h | question | option 1 | option 2` — start a reaction poll with two to five choices, up to seven days.
 
-All prefix commands, including these setup and management commands, remain owner-only through the existing global `OWNER_ID` check. Public ticket, application, and report buttons are available to members; their callbacks enforce the appropriate user/staff permissions.
+All prefix commands, including these setup and management commands, remain owner-only through the existing global `OWNER_ID` check. Prefix commands post a button workflow because Discord only accepts a modal as the direct response to an interaction; clicking the setup or edit button opens the modal. Payment panel buttons are public, while all create/edit form actions check `OWNER_ID` again.
+
+For tickets, configure `RA_STAFF_ROLE_ID`, `LOG_CHANNEL_ID`, and give the bot Manage Channels, View Channel, Send Messages, Read Message History, Attach Files, and Embed Links permissions. Tickets are private to the requester and configured staff role (server administrators can still bypass channel overwrites). Duplicate open tickets are blocked, ticket records and persistent buttons survive restarts, and a close confirmation creates a text transcript with message text and attachment links in the log channel before the bot deletes the ticket. Transcripts include up to the most recent 1,000 messages or 800,000 characters. If transcript logging or channel deletion fails, R.A. leaves the ticket open. `RA_TICKET_CATEGORY_ID` is optional.
+
+Payment destinations accept HTTPS URLs or validated Bitcoin mainnet addresses and BIP21 `bitcoin:` URIs. Other URL schemes are rejected. HTTPS destinations use a Discord link button. For an address or Bitcoin URI, Discord does not accept `bitcoin:` as a link-button URL, so the **Buy** button returns a private, copyable Bitcoin URI; opening or handing that URI to a wallet/provider depends on the user's device. R.A. only posts the destination and does not verify payments or issue refunds.
 
 Staff applications and reports are sent to `LOG_CHANNEL_ID`. Keep that channel private and restrict access to trusted staff. The JSON state file and `!ra_export` may contain sensitive staff notes and submissions; store and share them carefully.
 
@@ -160,4 +167,4 @@ For reaction roles and level roles, move the bot's highest role above every role
 
 ## Validation
 
-GitHub Actions runs `python -m py_compile bot.py ra_features.py`, installs requirements, and imports the R.A. feature module on pushes to `main`.
+GitHub Actions installs requirements, compiles all bot modules, imports the bot and feature modules with a non-production test token, and runs the unit tests on pushes to `main` and pull requests.

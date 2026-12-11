@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+bot_data.json
+ra_features.json
+ra_advanced.json
+*.tmp

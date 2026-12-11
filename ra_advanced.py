@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -11,6 +12,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import discord
 from discord.ext import commands, tasks
@@ -65,6 +67,159 @@ def make_embed(title: str, description: str = "", color: discord.Color = PURPLE)
     return embed
 
 
+_BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GENERATORS = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+
+
+def bitcoin_panel_slug(name: str) -> str:
+    """Return a stable, command-safe key for a named Bitcoin panel."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:40].rstrip("-")
+    if not slug:
+        raise ValueError("Panel name must contain at least one letter or number.")
+    return slug
+
+
+def _base58_address_is_valid(address: str) -> bool:
+    if not 26 <= len(address) <= 35 or any(char not in _BASE58_ALPHABET for char in address):
+        return False
+    number = 0
+    for char in address:
+        number = number * 58 + _BASE58_ALPHABET.index(char)
+    body = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    body = b"\x00" * (len(address) - len(address.lstrip("1"))) + body
+    if len(body) != 25 or body[0] not in {0x00, 0x05}:
+        return False
+    checksum = hashlib.sha256(hashlib.sha256(body[:-4]).digest()).digest()[:4]
+    return checksum == body[-4:]
+
+
+def _bech32_polymod(values: list[int]) -> int:
+    checksum = 1
+    for value in values:
+        top = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for index, generator in enumerate(_BECH32_GENERATORS):
+            if (top >> index) & 1:
+                checksum ^= generator
+    return checksum
+
+
+def _convert_bits(data: list[int], from_bits: int, to_bits: int) -> bytes | None:
+    accumulator = 0
+    bit_count = 0
+    result = bytearray()
+    max_value = (1 << to_bits) - 1
+    for value in data:
+        if value < 0 or value >> from_bits:
+            return None
+        accumulator = (accumulator << from_bits) | value
+        bit_count += from_bits
+        while bit_count >= to_bits:
+            bit_count -= to_bits
+            result.append((accumulator >> bit_count) & max_value)
+    if bit_count >= from_bits or ((accumulator << (to_bits - bit_count)) & max_value):
+        return None
+    return bytes(result)
+
+
+def _bech32_address_is_valid(address: str) -> bool:
+    if not 8 <= len(address) <= 90 or (address.lower() != address and address.upper() != address):
+        return False
+    value = address.lower()
+    separator = value.rfind("1")
+    if separator < 1 or separator + 7 > len(value) or value[:separator] != "bc":
+        return False
+    try:
+        data = [_BECH32_ALPHABET.index(char) for char in value[separator + 1:]]
+    except ValueError:
+        return False
+    hrp = value[:separator]
+    expanded_hrp = [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+    polymod = _bech32_polymod(expanded_hrp + data)
+    payload = data[:-6]
+    if not payload or payload[0] > 16:
+        return False
+    witness_version = payload[0]
+    expected_polymod = 1 if witness_version == 0 else 0x2BC830A3
+    if polymod != expected_polymod:
+        return False
+    program = _convert_bits(payload[1:], 5, 8)
+    if program is None or not 2 <= len(program) <= 40:
+        return False
+    if witness_version == 0 and len(program) not in {20, 32}:
+        return False
+    return True
+
+
+def validate_bitcoin_address(address: str) -> str:
+    """Validate a mainnet Base58Check or Bech32/Bech32m Bitcoin address."""
+    candidate = address.strip()
+    if _base58_address_is_valid(candidate):
+        return candidate
+    if _bech32_address_is_valid(candidate):
+        return candidate.lower()
+    raise ValueError("Enter a valid Bitcoin mainnet address or a safe Bitcoin URI.")
+
+
+def normalize_bitcoin_uri(value: str) -> str:
+    """Validate a BIP21 URI and keep only known, non-redirecting fields."""
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() != "bitcoin" or parsed.netloc or parsed.fragment or not parsed.path:
+        raise ValueError("The Bitcoin URI must use bitcoin:<address> with no host or fragment.")
+    address = validate_bitcoin_address(parsed.path)
+    if re.search(r"%(?![0-9a-fA-F]{2})", parsed.query):
+        raise ValueError("The Bitcoin URI contains invalid percent encoding.")
+    try:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=bool(parsed.query), max_num_fields=4)
+    except ValueError as exc:
+        raise ValueError("The Bitcoin URI has an invalid query string.") from exc
+    allowed = {"amount", "label", "message"}
+    seen: set[str] = set()
+    normalized: list[tuple[str, str]] = []
+    for key, item in pairs:
+        if key not in allowed or key in seen:
+            raise ValueError("The Bitcoin URI may only contain one each of amount, label, and message.")
+        seen.add(key)
+        if any(ord(char) < 32 or ord(char) == 127 for char in item):
+            raise ValueError("The Bitcoin URI query contains control characters.")
+        if key == "amount":
+            if not re.fullmatch(r"(?:0|[1-9]\d{0,7})(?:\.\d{1,8})?", item):
+                raise ValueError("The Bitcoin amount must be a decimal value with up to 8 places.")
+            if float(item) <= 0 or float(item) > 21_000_000:
+                raise ValueError("The Bitcoin amount must be greater than 0 and at most 21,000,000 BTC.")
+        elif len(item) > 120:
+            raise ValueError(f"The Bitcoin URI {key} value must be 120 characters or fewer.")
+        normalized.append((key, item))
+    query = urlencode(normalized, doseq=True, quote_via=quote)
+    return f"bitcoin:{address}" + (f"?{query}" if query else "")
+
+
+def validate_payment_target(value: str) -> tuple[str, str]:
+    """Return (target, kind), accepting only HTTPS links or Bitcoin addresses/URIs."""
+    candidate = value.strip()
+    if not candidate or len(candidate) > 512:
+        raise ValueError("Enter an HTTPS payment URL or a Bitcoin mainnet address/URI (maximum 512 characters).")
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in candidate) or "\\" in candidate:
+        raise ValueError("The payment target cannot contain whitespace, control characters, or backslashes.")
+    parsed = urlsplit(candidate)
+    scheme = parsed.scheme.lower()
+    if scheme == "bitcoin":
+        return normalize_bitcoin_uri(candidate), "bitcoin_uri"
+    if scheme:
+        if scheme != "https":
+            raise ValueError("Payment links must use HTTPS. Other URL schemes are not allowed.")
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError("Enter a valid HTTPS payment URL without embedded credentials.")
+        try:
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("The HTTPS payment URL contains an invalid port.") from exc
+        return candidate, "https_url"
+    address = validate_bitcoin_address(candidate)
+    return f"bitcoin:{address}", "bitcoin_uri"
+
+
 class AdvancedStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -73,7 +228,7 @@ class AdvancedStore:
             "events": [], "exemptions": {}, "auto_lockdown": {}, "trusted_bots": {},
             "known_webhooks": {}, "staff_notes": {}, "staff_submissions": [],
             "tickets": {}, "autoreplies": {}, "scheduled_messages": [], "polls": [],
-            "decoy_invites": {}, "staff_duty": {}, "case_reviews": {},
+            "decoy_invites": {}, "staff_duty": {}, "case_reviews": {}, "bitcoin_panels": {},
         }
         self.load()
 
@@ -159,14 +314,17 @@ class TicketPanelView(discord.ui.View):
             await interaction.response.send_message("Tickets can only be opened in a server.", ephemeral=True)
             return
         key = f"{guild.id}:{interaction.user.id}"
-        existing_id = self.cog.store.data["tickets"].get(key)
-        existing = guild.get_channel(int(existing_id)) if existing_id else None
-        if existing is not None:
-            await interaction.response.send_message(f"You already have an open ticket: {existing.mention}", ephemeral=True)
-            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         me = guild.me
         if me is None or not me.guild_permissions.manage_channels:
-            await interaction.response.send_message("R.A. needs Manage Channels to create private tickets.", ephemeral=True)
+            await interaction.followup.send("R.A. needs Manage Channels to create private tickets.", ephemeral=True)
+            return
+        if not STAFF_ROLE_ID:
+            await interaction.followup.send("Tickets are not configured: set `RA_STAFF_ROLE_ID` to the server staff role.", ephemeral=True)
+            return
+        staff_role = guild.get_role(STAFF_ROLE_ID)
+        if staff_role is None:
+            await interaction.followup.send("Tickets are not configured: `RA_STAFF_ROLE_ID` is not a role in this server.", ephemeral=True)
             return
         overwrites: dict[Any, discord.PermissionOverwrite] = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -175,33 +333,79 @@ class TicketPanelView(discord.ui.View):
             me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
                                             manage_channels=True),
         }
-        staff_role = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
-        if staff_role:
-            overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                                             attach_files=True, embed_links=True)
         category = guild.get_channel(TICKET_CATEGORY_ID) if TICKET_CATEGORY_ID else None
-        if not isinstance(category, discord.CategoryChannel):
-            category = None
+        if category is not None and not isinstance(category, discord.CategoryChannel):
+            await interaction.followup.send("Tickets are not configured: `RA_TICKET_CATEGORY_ID` must point to a category channel.", ephemeral=True)
+            return
         safe_name = re.sub(r"[^a-z0-9-]", "-", interaction.user.name.lower())[:30].strip("-") or "member"
-        try:
-            channel = await guild.create_text_channel(
-                name=f"ticket-{safe_name}", category=category, overwrites=overwrites,
-                topic=f"R.A. support ticket | opener={interaction.user.id}",
-                reason=f"Support ticket opened by {interaction.user} ({interaction.user.id})",
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message("I could not create the ticket. Check my channel permissions and role order.", ephemeral=True)
-            return
-        except discord.HTTPException:
-            await interaction.response.send_message("Discord could not create that ticket. Please try again.", ephemeral=True)
-            return
-        self.cog.store.data["tickets"][key] = channel.id
-        await self.cog.store.save()
-        await channel.send(
-            f"Welcome {interaction.user.mention}! Please describe what you need help with.\n"
-            "A staff member will reply here. Do not share passwords or private authentication codes.",
-            view=TicketCloseView(self.cog),
-        )
-        await interaction.response.send_message(f"Your private ticket is ready: {channel.mention}", ephemeral=True)
+        lock = self.cog.ticket_locks[key]
+        async with lock:
+            existing_id = self.cog.store.data["tickets"].get(key)
+            existing = None
+            if existing_id is not None:
+                try:
+                    existing_id = int(existing_id)
+                except (TypeError, ValueError):
+                    self.cog.store.data["tickets"].pop(key, None)
+                    existing_id = None
+                if existing_id is not None:
+                    existing = guild.get_channel(existing_id)
+                if existing_id is not None and existing is None:
+                    try:
+                        existing = await guild.fetch_channel(existing_id)
+                    except discord.NotFound:
+                        self.cog.store.data["tickets"].pop(key, None)
+                    except (discord.Forbidden, discord.HTTPException):
+                        await interaction.followup.send("I could not verify your saved ticket. Please ask the server owner to check the bot logs.", ephemeral=True)
+                        return
+                if isinstance(existing, discord.TextChannel):
+                    await interaction.followup.send(f"You already have an open ticket: {existing.mention}", ephemeral=True)
+                    return
+                if existing is not None:
+                    self.cog.store.data["tickets"].pop(key, None)
+            try:
+                channel = await guild.create_text_channel(
+                    name=f"ticket-{safe_name}", category=category, overwrites=overwrites,
+                    topic=f"R.A. support ticket | opener={interaction.user.id}",
+                    reason=f"Support ticket opened by {interaction.user} ({interaction.user.id})",
+                )
+            except discord.Forbidden:
+                await interaction.followup.send("I could not create the ticket. Check Manage Channels and the bot's channel permissions.", ephemeral=True)
+                return
+            except discord.HTTPException:
+                log.exception("Discord could not create ticket channel for %s", key)
+                await interaction.followup.send("Discord could not create that ticket. Please try again later.", ephemeral=True)
+                return
+            self.cog.store.data["tickets"][key] = channel.id
+            try:
+                await self.cog.store.save()
+            except OSError:
+                self.cog.store.data["tickets"].pop(key, None)
+                cleaned_up = True
+                try:
+                    await channel.delete(reason="R.A. could not persist the new ticket record")
+                except discord.HTTPException:
+                    cleaned_up = False
+                    log.exception("Could not clean up unpersisted ticket channel %s", channel.id)
+                log.exception("Could not save ticket state for %s", key)
+                message = ("R.A. could not save ticket state, and removed the untracked channel. Check the bot's data file permissions."
+                           if cleaned_up else "R.A. could not save ticket state or remove the untracked channel. Please notify the server owner so they can remove it.")
+                await interaction.followup.send(message, ephemeral=True)
+                return
+            try:
+                await channel.send(
+                    f"Welcome {interaction.user.mention}! Please describe what you need help with.\n"
+                    "A staff member will reply here. Do not share passwords or private authentication codes.",
+                    view=TicketCloseView(self.cog),
+                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                )
+            except discord.HTTPException:
+                log.exception("Ticket %s was created but its welcome message could not be sent", channel.id)
+                await interaction.followup.send(f"Your private ticket was created: {channel.mention}. The welcome message failed to send; please notify staff if the channel looks empty.", ephemeral=True)
+                return
+            await interaction.followup.send(f"Your private ticket is ready: {channel.mention}", ephemeral=True)
 
 
 class TicketCloseView(discord.ui.View):
@@ -214,28 +418,209 @@ class TicketCloseView(discord.ui.View):
         if not isinstance(interaction.channel, discord.TextChannel) or interaction.guild is None:
             await interaction.response.send_message("This is not a ticket channel.", ephemeral=True)
             return
-        opener_id = None
-        for key, channel_id in self.cog.store.data["tickets"].items():
-            if int(channel_id) == interaction.channel.id:
-                opener_id = int(key.split(":", 1)[1])
-                break
-        member = interaction.guild.get_member(interaction.user.id)
-        allowed = interaction.user.id == opener_id or interaction.user.id == OWNER_ID
-        if member and STAFF_ROLE_ID and any(role.id == STAFF_ROLE_ID for role in member.roles):
-            allowed = True
-        if not allowed or opener_id is None:
+        ticket = self.cog.find_ticket(interaction.guild.id, interaction.channel.id)
+        if ticket is None:
+            await interaction.response.send_message("This channel is not a tracked R.A. ticket.", ephemeral=True)
+            return
+        if not self.cog.can_close_ticket(interaction.user, interaction.guild, ticket[1]):
             await interaction.response.send_message("Only the ticket opener or configured staff can close this ticket.", ephemeral=True)
             return
-        await interaction.response.send_message("Ticket closed. This channel will be deleted in 5 seconds.", ephemeral=True)
-        for key, channel_id in list(self.cog.store.data["tickets"].items()):
-            if int(channel_id) == interaction.channel.id:
-                self.cog.store.data["tickets"].pop(key, None)
-        await self.cog.store.save()
-        await asyncio.sleep(5)
+        await interaction.response.send_message(
+            "Close this ticket? R.A. will save a transcript to the configured log channel before deleting it.",
+            ephemeral=True,
+            view=TicketCloseConfirmationView(self.cog, interaction.channel.id, interaction.user.id),
+        )
+
+
+class TicketCloseConfirmationView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced", channel_id: int, requester_id: int, *, timeout: float = 120) -> None:
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.channel_id = channel_id
+        self.requester_id = requester_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("Only the person who requested this close can confirm it.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm close", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def confirm_close(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        guild = interaction.guild
+        channel = guild.get_channel(self.channel_id) if guild else None
+        if guild is None or not isinstance(channel, discord.TextChannel):
+            await interaction.response.send_message("The ticket channel is no longer available.", ephemeral=True)
+            return
+        ticket = self.cog.find_ticket(guild.id, channel.id)
+        if ticket is None or not self.cog.can_close_ticket(interaction.user, guild, ticket[1]):
+            await interaction.response.send_message("You are not allowed to close this ticket, or it is already closed.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.cog.close_ticket_with_transcript(channel, interaction.user)
+        await interaction.followup.send(result, ephemeral=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_close(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="Ticket close cancelled.", view=None)
+
+
+class BitcoinSetupView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Configure Bitcoin panel", style=discord.ButtonStyle.primary, emoji="₿", custom_id="ra:bitcoin:setup")
+    async def configure(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("Only the configured bot owner can configure payment panels.", ephemeral=True)
+            return
+        if interaction.guild is None:
+            await interaction.response.send_message("Use this workflow in a server.", ephemeral=True)
+            return
+        await interaction.response.send_modal(BitcoinPanelModal(self.cog))
+
+
+class BitcoinEditView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced", guild_id: int, panel_key: str) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.panel_key = panel_key
+
+    @discord.ui.button(label="Open edit form", style=discord.ButtonStyle.primary, emoji="✏️")
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("Only the configured bot owner can edit payment panels.", ephemeral=True)
+            return
+        if interaction.guild is None or interaction.guild.id != self.guild_id:
+            await interaction.response.send_message("Run the edit command in the panel's server.", ephemeral=True)
+            return
+        record = self.cog.store.data["bitcoin_panels"].get(self.panel_key)
+        if not isinstance(record, dict):
+            await interaction.response.send_message("That saved Bitcoin panel no longer exists.", ephemeral=True)
+            return
+        await interaction.response.send_modal(BitcoinPanelModal(self.cog, panel_key=self.panel_key, record=record))
+
+
+class BitcoinPanelModal(discord.ui.Modal):
+    def __init__(self, cog: "RAAdvanced", *, panel_key: str | None = None,
+                 record: dict[str, Any] | None = None) -> None:
+        super().__init__(title="Edit Bitcoin payment panel" if record else "Create Bitcoin payment panel", timeout=300)
+        self.cog = cog
+        self.panel_key = panel_key
+        self.original_record = record
+        saved = record or {}
+        default = lambda key, limit: str(saved.get(key, ""))[:limit]
+        self.panel_name_input = discord.ui.TextInput(
+            label="Unique panel name", placeholder="For example: Monthly Support", max_length=50,
+            default=default("name", 50), required=True,
+        )
+        self.target_input = discord.ui.TextInput(
+            label="HTTPS payment URL or Bitcoin address/URI", placeholder="https://… or a Bitcoin mainnet address",
+            max_length=512, default=default("target", 512), required=True,
+        )
+        self.price_input = discord.ui.TextInput(
+            label="Display price text", placeholder="For example: 0.001 BTC or €25", max_length=100,
+            default=default("price_text", 100), required=True,
+        )
+        self.title_input = discord.ui.TextInput(
+            label="Optional panel title", placeholder="Leave blank to use the panel name", max_length=100,
+            default=default("title", 100), required=False,
+        )
+        self.description_input = discord.ui.TextInput(
+            label="Optional panel description", placeholder="Short information shown in the embed", max_length=1000,
+            style=discord.TextStyle.paragraph, default=default("description", 1000), required=False,
+        )
+        for item in (self.panel_name_input, self.target_input, self.price_input, self.title_input, self.description_input):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message("Only the configured bot owner can save payment panels.", ephemeral=True)
+            return
+        if interaction.guild is None or not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message("Create or edit Bitcoin panels from a server text channel.", ephemeral=True)
+            return
+        panel_name = str(self.panel_name_input.value).strip()
+        price_text = str(self.price_input.value).strip()
+        if not panel_name or not price_text:
+            await interaction.response.send_message("Panel name and display price are required.", ephemeral=True)
+            return
         try:
-            await interaction.channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
-        except discord.HTTPException:
-            log.exception("Could not delete closed ticket channel %s", interaction.channel.id)
+            slug = bitcoin_panel_slug(panel_name)
+            target, target_kind = validate_payment_target(str(self.target_input.value))
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        if len(target) > 512:
+            await interaction.response.send_message("The normalized Bitcoin URI is too long; shorten the URI labels or message.", ephemeral=True)
+            return
+        title = str(self.title_input.value).strip()[:100]
+        description = str(self.description_input.value).strip()[:1000]
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.cog.save_bitcoin_panel(
+            interaction, panel_key=self.panel_key, panel_name=panel_name, slug=slug,
+            target=target, target_kind=target_kind, price_text=price_text,
+            title=title, description=description,
+        )
+        await interaction.followup.send(result, ephemeral=True)
+
+
+class BitcoinAddressBuyView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Buy", style=discord.ButtonStyle.primary, emoji="₿", custom_id="ra:bitcoin:buy")
+    async def buy(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None or interaction.message is None:
+            await interaction.response.send_message("Use this Bitcoin panel inside its server.", ephemeral=True)
+            return
+        record = next((panel for panel in self.cog.store.data["bitcoin_panels"].values()
+                       if isinstance(panel, dict)
+                       and _matches_bitcoin_panel_message(panel, interaction.guild.id, interaction.message.id)), None)
+        if not isinstance(record, dict) or record.get("target_kind") != "bitcoin_uri":
+            await interaction.response.send_message("This Bitcoin panel is no longer available. Ask the server owner to refresh it.", ephemeral=True)
+            return
+        try:
+            uri = normalize_bitcoin_uri(str(record.get("target", "")))
+        except ValueError:
+            await interaction.response.send_message("This Bitcoin panel has an invalid saved payment URI. Ask the server owner to edit it.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Copy this Bitcoin payment URI into your wallet/provider:\n`{uri}`\n"
+            "Wallet/provider handling depends on your device. If it does not open automatically, copy the URI into your wallet.",
+            ephemeral=True,
+        )
+
+
+class BitcoinLinkBuyView(discord.ui.View):
+    def __init__(self, url: str) -> None:
+        super().__init__(timeout=None)
+        self.add_item(discord.ui.Button(label="Buy", style=discord.ButtonStyle.link, url=url))
+
+
+def build_bitcoin_panel_embed(record: dict[str, Any]) -> discord.Embed:
+    panel_name = str(record.get("name", "Bitcoin Payment"))
+    title = str(record.get("title", "")).strip() or panel_name
+    description = str(record.get("description", "")).strip() or "Use the button below to continue with this payment."
+    embed = make_embed(title, description, AMBER)
+    embed.add_field(name="Price", value=str(record.get("price_text", "—"))[:100], inline=True)
+    embed.add_field(
+        name="Payment",
+        value="Bitcoin wallet URI" if record.get("target_kind") == "bitcoin_uri" else "Payment provider link",
+        inline=True,
+    )
+    embed.set_footer(text=f"R.A. • {panel_name[:70]} • wallet/provider handling depends on the user's device")
+    return embed
+
+
+def _matches_bitcoin_panel_message(panel: dict[str, Any], guild_id: int, message_id: int) -> bool:
+    try:
+        return int(panel.get("guild_id", 0)) == guild_id and int(panel.get("message_id", 0)) == message_id
+    except (TypeError, ValueError):
+        return False
 
 
 class StaffDutyView(discord.ui.View):
@@ -314,6 +699,9 @@ class RAAdvanced(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.store = AdvancedStore(STORE_PATH)
+        self.ticket_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.ticket_close_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.bitcoin_panel_lock = asyncio.Lock()
         self.nuke_windows: dict[tuple[int, int], deque[float]] = defaultdict(deque)
         self.voice_windows: dict[int, deque[float]] = defaultdict(deque)
         self.voice_alert_at: dict[int, float] = {}
@@ -322,6 +710,8 @@ class RAAdvanced(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(TicketPanelView(self))
         self.bot.add_view(TicketCloseView(self))
+        self.bot.add_view(BitcoinSetupView(self))
+        self.bot.add_view(BitcoinAddressBuyView(self))
         self.bot.add_view(StaffSubmissionView(self, "report"))
         self.bot.add_view(StaffSubmissionView(self, "application"))
         self.bot.add_view(StaffDutyView(self))
@@ -356,6 +746,248 @@ class RAAdvanced(commands.Cog):
             await channel.send(embed=embed)
         except discord.HTTPException:
             log.exception("Could not send an R.A. alert to the log channel")
+
+    async def save_bitcoin_panel(
+        self,
+        interaction: discord.Interaction,
+        *,
+        panel_key: str | None,
+        panel_name: str,
+        slug: str,
+        target: str,
+        target_kind: str,
+        price_text: str,
+        title: str,
+        description: str,
+    ) -> str:
+        guild = interaction.guild
+        channel = interaction.channel
+        if guild is None or not isinstance(channel, discord.TextChannel):
+            return "Create or edit Bitcoin panels from a server text channel."
+        new_key = f"{guild.id}:{slug}"
+        async with self.bitcoin_panel_lock:
+            panels = self.store.data["bitcoin_panels"]
+            if new_key in panels and new_key != panel_key:
+                return "A panel with that name already exists in this server. Use `!edit_bitcoin <panel name>` to change it."
+            now = utcnow().isoformat()
+            record: dict[str, Any] = {
+                "name": panel_name,
+                "slug": slug,
+                "target": target,
+                "target_kind": target_kind,
+                "price_text": price_text,
+                "title": title,
+                "description": description,
+                "guild_id": guild.id,
+                "channel_id": channel.id,
+                "created_at": now,
+                "updated_at": now,
+            }
+            embed = build_bitcoin_panel_embed(record)
+            view = BitcoinAddressBuyView(self) if target_kind == "bitcoin_uri" else BitcoinLinkBuyView(target)
+            if panel_key is None:
+                try:
+                    message = await channel.send(
+                        embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.Forbidden:
+                    return "R.A. cannot post in this channel. Check View Channel, Send Messages, and Embed Links permissions."
+                except discord.HTTPException:
+                    log.exception("Could not post Bitcoin panel in channel %s", channel.id)
+                    return "Discord could not post the Bitcoin panel. Please try again."
+                record["message_id"] = message.id
+                panels[new_key] = record
+                try:
+                    await self.store.save()
+                except OSError:
+                    panels.pop(new_key, None)
+                    removed = True
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        removed = False
+                        log.exception("Could not remove Bitcoin panel %s after state-save failure", message.id)
+                    log.exception("Could not save Bitcoin panel state %s", new_key)
+                    if removed:
+                        return "R.A. removed the panel because it could not save its state. Check the bot's data file permissions."
+                    return "R.A. could not save the panel or remove its message. It may still be visible without saved state; delete it manually and check the data file permissions."
+                return f"Bitcoin panel **{panel_name}** posted in {channel.mention}."
+
+            raw_old_record = panels.get(panel_key)
+            if not isinstance(raw_old_record, dict):
+                return "That saved Bitcoin panel no longer exists."
+            old_record = dict(raw_old_record)
+            try:
+                old_guild_id = int(old_record.get("guild_id", 0))
+                old_channel_id = int(old_record["channel_id"])
+                old_message_id = int(old_record["message_id"])
+            except (KeyError, TypeError, ValueError):
+                return "The saved panel record is incomplete. Its data was left unchanged."
+            if old_guild_id != guild.id:
+                return "That panel belongs to a different server."
+            panel_channel: discord.abc.GuildChannel | None = guild.get_channel(old_channel_id)
+            if panel_channel is None:
+                try:
+                    panel_channel = await guild.fetch_channel(old_channel_id)
+                except discord.NotFound:
+                    return "The saved panel channel is no longer available. Its data was left unchanged."
+                except (discord.Forbidden, discord.HTTPException):
+                    log.exception("Could not fetch Bitcoin panel channel %s", old_channel_id)
+                    return "R.A. could not access the saved panel channel. Check the bot's permissions."
+            if not isinstance(panel_channel, discord.TextChannel):
+                return "The saved panel channel is no longer a text channel. Its data was left unchanged."
+            try:
+                message = await panel_channel.fetch_message(old_message_id)
+            except discord.NotFound:
+                return "The saved panel message no longer exists. Its data was left unchanged."
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not fetch Bitcoin panel message %s", old_message_id)
+                return "R.A. could not access the existing panel message. Check channel history and message permissions."
+            record["channel_id"] = old_channel_id
+            record["message_id"] = old_message_id
+            record["created_at"] = old_record.get("created_at", now)
+            try:
+                await message.edit(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+            except discord.Forbidden:
+                return "R.A. cannot edit the existing panel message. Check Manage Messages and Embed Links permissions."
+            except discord.HTTPException:
+                log.exception("Could not edit Bitcoin panel message %s", old_message_id)
+                return "Discord could not update that panel. The saved panel data was left unchanged."
+            panels.pop(panel_key, None)
+            panels[new_key] = record
+            try:
+                await self.store.save()
+            except OSError:
+                panels.pop(new_key, None)
+                panels[panel_key] = old_record
+                rollback_ok = True
+                try:
+                    old_target, old_kind = validate_payment_target(str(old_record.get("target", "")))
+                    old_view = BitcoinAddressBuyView(self) if old_kind == "bitcoin_uri" else BitcoinLinkBuyView(old_target)
+                    await message.edit(embed=build_bitcoin_panel_embed(old_record), view=old_view,
+                                       allowed_mentions=discord.AllowedMentions.none())
+                except (ValueError, discord.HTTPException):
+                    rollback_ok = False
+                    log.exception("Could not roll back Bitcoin panel message %s after state-save failure", old_message_id)
+                log.exception("Could not save edited Bitcoin panel state %s", new_key)
+                if rollback_ok:
+                    return "R.A. restored the saved panel because it could not save the edit. Check the bot's data file permissions."
+                return "R.A. could not save the edit and could not restore the message. The saved record is unchanged; rerun `!edit_bitcoin` to synchronize it after fixing the data file."
+            return f"Bitcoin panel **{panel_name}** updated."
+
+    def find_ticket(self, guild_id: int, channel_id: int) -> tuple[str, int, int] | None:
+        for key, raw_channel_id in self.store.data["tickets"].items():
+            try:
+                saved_guild_id, opener_id = (int(value) for value in key.split(":", 1))
+                saved_channel_id = int(raw_channel_id)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if saved_guild_id == guild_id and saved_channel_id == channel_id:
+                return key, opener_id, saved_channel_id
+        return None
+
+    @staticmethod
+    def can_close_ticket(user: discord.abc.User, guild: discord.Guild, opener_id: int) -> bool:
+        if user.id in {opener_id, OWNER_ID}:
+            return True
+        member = user if isinstance(user, discord.Member) else guild.get_member(user.id)
+        return bool(member and STAFF_ROLE_ID and any(role.id == STAFF_ROLE_ID for role in member.roles))
+
+    async def close_ticket_with_transcript(
+        self, channel: discord.TextChannel, closer: discord.abc.User,
+    ) -> str:
+        async with self.ticket_close_locks[channel.id]:
+            current_ticket = self.find_ticket(channel.guild.id, channel.id)
+            if current_ticket is None:
+                return "This ticket was already closed or is no longer tracked."
+            if not LOG_CHANNEL_ID:
+                return "Ticket left open: set `LOG_CHANNEL_ID` so R.A. can save the transcript before closing."
+            log_channel = self.bot.get_channel(LOG_CHANNEL_ID)
+            if log_channel is None:
+                try:
+                    log_channel = await self.bot.fetch_channel(LOG_CHANNEL_ID)
+                except discord.NotFound:
+                    return "Ticket left open: the configured log channel no longer exists. Check `LOG_CHANNEL_ID`."
+                except (discord.Forbidden, discord.HTTPException):
+                    log.exception("Could not fetch ticket log channel %s", LOG_CHANNEL_ID)
+                    return "Ticket left open: R.A. could not access the configured log channel."
+            if not isinstance(log_channel, discord.TextChannel):
+                return "Ticket left open: `LOG_CHANNEL_ID` must point to a text channel."
+            if log_channel.id == channel.id:
+                return "Ticket left open: the ticket channel cannot also be its transcript log channel."
+
+            header = [
+                f"R.A. ticket transcript — {channel.guild.name} ({channel.guild.id})",
+                f"Channel: #{channel.name} ({channel.id})",
+                f"Requester ID: {current_ticket[1]}",
+                f"Closed by: {closer} ({closer.id})",
+                f"Exported: {utcnow().isoformat()}",
+                "",
+            ]
+            body: list[str] = []
+            truncated = False
+            transcript_chars = sum(map(len, header))
+            recent_messages: list[discord.Message] = []
+            try:
+                async for message in channel.history(limit=1001, oldest_first=False):
+                    if len(recent_messages) == 1000:
+                        truncated = True
+                        break
+                    recent_messages.append(message)
+                for message in recent_messages:
+                    lines = [
+                        f"[{message.created_at.isoformat()}] {message.author} ({message.author.id}):",
+                        message.content or "(no text content)",
+                    ]
+                    for attachment in message.attachments:
+                        lines.append(f"[attachment: {attachment.filename}] {attachment.url}")
+                    for embed in message.embeds:
+                        if embed.url:
+                            lines.append(f"[embed link] {embed.url}")
+                    lines.append("")
+                    entry = "\n".join(lines)
+                    if transcript_chars + len(entry) > 800_000:
+                        truncated = True
+                        break
+                    body.append(entry)
+                    transcript_chars += len(entry)
+                body.reverse()
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not read ticket history for transcript %s", channel.id)
+                return "Ticket left open: R.A. could not read the ticket history to build its transcript."
+            transcript = "\n".join(header + body)
+            if truncated:
+                transcript += "\n[Transcript truncated to the most recent 1,000 messages or 800,000 characters.]\n"
+            embed = make_embed(
+                "Ticket Transcript",
+                f"Ticket `#{channel.name}` (`{channel.id}`) was closed by <@{closer.id}>.\n"
+                f"Requester: <@{current_ticket[1]}> (`{current_ticket[1]}`)\n"
+                f"Messages included: **{len(body)}**" + (" (truncated)" if truncated else ""),
+                LAVENDER,
+            )
+            try:
+                await log_channel.send(
+                    embed=embed,
+                    file=discord.File(io.BytesIO(transcript.encode("utf-8")), filename=f"ticket-{channel.guild.id}-{channel.id}.txt"),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not save transcript for ticket %s", channel.id)
+                return "Ticket left open: R.A. could not upload the transcript to the configured log channel."
+            try:
+                await channel.delete(reason=f"Ticket closed by {closer} ({closer.id}) after transcript logging")
+            except discord.Forbidden:
+                return "The transcript was logged, but R.A. could not delete the ticket channel. Check Manage Channels."
+            except discord.HTTPException:
+                log.exception("Could not delete ticket channel %s after transcript logging", channel.id)
+                return "The transcript was logged, but Discord could not delete the ticket channel."
+            self.store.data["tickets"].pop(current_ticket[0], None)
+            try:
+                await self.store.save()
+            except OSError:
+                log.exception("Ticket %s was deleted but the state file could not be updated", channel.id)
+                return "Ticket closed and transcript logged. The state file could not be updated; R.A. will remove its stale entry when the requester next opens a ticket."
+            return "Ticket transcript saved and channel closed."
 
     def guild_events(self, guild_id: int, count: int = 10) -> list[dict[str, Any]]:
         return [e for e in self.store.data["events"] if int(e.get("guild_id", 0)) == guild_id][-count:]
@@ -750,21 +1382,59 @@ class RAAdvanced(commands.Cog):
     @commands.command(name="ticket_panel")
     @commands.guild_only()
     async def ticket_panel(self, ctx: commands.Context) -> None:
-        await ctx.send(embed=make_embed("Support Tickets", "Open a private support channel with the server team."), view=TicketPanelView(self))
+        await ctx.send(
+            embed=make_embed("Support Tickets", "Open one private support channel with the server team. The requester and configured staff role can see it. Closing saves a transcript to the configured log channel first."),
+            view=TicketPanelView(self),
+        )
 
     @commands.command(name="ticket_close")
     @commands.guild_only()
     async def ticket_close(self, ctx: commands.Context) -> None:
-        channel_id = ctx.channel.id
-        key_to_remove = next((key for key, value in self.store.data["tickets"].items() if int(value) == channel_id), None)
-        if key_to_remove is None:
+        if not isinstance(ctx.channel, discord.TextChannel):
+            await ctx.send("Use this command inside a ticket text channel.")
+            return
+        ticket = self.find_ticket(ctx.guild.id, ctx.channel.id)
+        if ticket is None:
             await ctx.send("This channel is not a tracked R.A. ticket.")
             return
-        self.store.data["tickets"].pop(key_to_remove, None)
-        await self.store.save()
-        await ctx.send("Ticket closing in 5 seconds.")
-        await asyncio.sleep(5)
-        await ctx.channel.delete(reason=f"Ticket closed by {ctx.author}")
+        if not self.can_close_ticket(ctx.author, ctx.guild, ticket[1]):
+            await ctx.send("Only the ticket opener or configured staff can close this ticket.")
+            return
+        await ctx.send(
+            "Confirm ticket closure? R.A. will save the transcript to the configured log channel before deleting this channel.",
+            view=TicketCloseConfirmationView(self, ctx.channel.id, ctx.author.id),
+            delete_after=120,
+        )
+
+    @commands.command(name="setup_bitcoin")
+    @commands.guild_only()
+    async def setup_bitcoin(self, ctx: commands.Context) -> None:
+        await ctx.send(
+            embed=make_embed(
+                "Bitcoin Payment Panel Setup",
+                "Use the button to enter a unique name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description. Only the configured bot owner can open or submit the form.",
+                AMBER,
+            ),
+            view=BitcoinSetupView(self),
+        )
+
+    @commands.command(name="edit_bitcoin")
+    @commands.guild_only()
+    async def edit_bitcoin(self, ctx: commands.Context, *, panel_name: str) -> None:
+        try:
+            slug = bitcoin_panel_slug(panel_name)
+        except ValueError as exc:
+            await ctx.send(str(exc))
+            return
+        key = f"{ctx.guild.id}:{slug}"
+        record = self.store.data["bitcoin_panels"].get(key)
+        if not isinstance(record, dict):
+            await ctx.send(f"No Bitcoin panel named **{panel_name.strip()}** exists in this server.")
+            return
+        await ctx.send(
+            embed=make_embed("Edit Bitcoin Panel", f"Open the form to edit **{record.get('name', panel_name)}**.", AMBER),
+            view=BitcoinEditView(self, ctx.guild.id, key),
+        )
 
     @commands.command(name="autoreply_add")
     @commands.guild_only()
