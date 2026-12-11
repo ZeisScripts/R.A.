@@ -1409,14 +1409,33 @@ class RAAdvanced(commands.Cog):
     @commands.command(name="setup_bitcoin")
     @commands.guild_only()
     async def setup_bitcoin(self, ctx: commands.Context) -> None:
-        await ctx.send(
-            embed=make_embed(
-                "Bitcoin Payment Panel Setup",
-                "Use the button to enter a unique name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description. Only the configured bot owner can open or submit the form.",
-                AMBER,
-            ),
-            view=BitcoinSetupView(self),
-        )
+        try:
+            await ctx.send(
+                embed=make_embed(
+                    "Bitcoin Payment Panel Setup",
+                    "Use the button to enter a unique name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description. Only the configured bot owner can open or submit the form.",
+                    AMBER,
+                ),
+                view=BitcoinSetupView(self),
+            )
+        except discord.HTTPException as exc:
+            log.error(
+                "Could not post Bitcoin setup workflow in channel %s",
+                getattr(ctx.channel, "id", "unknown"),
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+            message = (
+                "R.A. couldn't post the Bitcoin setup panel. Check that it has View Channel, "
+                "Send Messages, and Embed Links in this channel, then rerun `!setup_bitcoin`. "
+                "If those permissions are present, check the bot logs for the Discord error."
+            )
+            try:
+                await ctx.send(message)
+            except discord.HTTPException:
+                try:
+                    await ctx.author.send(f"{message}\nChannel: {getattr(ctx.channel, 'mention', 'unknown')}")
+                except discord.HTTPException:
+                    log.exception("Could not notify the owner that Bitcoin setup failed to post")
 
     @commands.command(name="edit_bitcoin")
     @commands.guild_only()
