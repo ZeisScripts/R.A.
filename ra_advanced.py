@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import json
 import logging
@@ -72,6 +73,7 @@ class AdvancedStore:
             "events": [], "exemptions": {}, "auto_lockdown": {}, "trusted_bots": {},
             "known_webhooks": {}, "staff_notes": {}, "staff_submissions": [],
             "tickets": {}, "autoreplies": {}, "scheduled_messages": [], "polls": [],
+            "decoy_invites": {}, "staff_duty": {}, "case_reviews": {},
         }
         self.load()
 
@@ -236,6 +238,37 @@ class TicketCloseView(discord.ui.View):
             log.exception("Could not delete closed ticket channel %s", interaction.channel.id)
 
 
+class StaffDutyView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Toggle on-duty status", style=discord.ButtonStyle.primary, emoji="🟢", custom_id="ra:staff:duty:toggle")
+    async def toggle_duty(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message("Use this in the server.", ephemeral=True)
+            return
+        staff_role = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+        authorized = member.id == OWNER_ID or member.guild_permissions.manage_guild
+        if staff_role and staff_role in member.roles:
+            authorized = True
+        if not authorized:
+            await interaction.response.send_message("This panel is only for configured staff members.", ephemeral=True)
+            return
+        key = f"{guild.id}:{member.id}"
+        duty = self.cog.store.data["staff_duty"]
+        if key in duty:
+            duty.pop(key, None)
+            status = "off duty"
+        else:
+            duty[key] = utcnow().isoformat()
+            status = "on duty"
+        await self.cog.store.save()
+        await interaction.response.send_message(f"You are now **{status}**.", ephemeral=True)
+
+
 class ControlPanelView(discord.ui.View):
     def __init__(self, cog: "RAAdvanced") -> None:
         super().__init__(timeout=180)
@@ -291,6 +324,7 @@ class RAAdvanced(commands.Cog):
         self.bot.add_view(TicketCloseView(self))
         self.bot.add_view(StaffSubmissionView(self, "report"))
         self.bot.add_view(StaffSubmissionView(self, "application"))
+        self.bot.add_view(StaffDutyView(self))
         self.maintenance.start()
 
     def cog_unload(self) -> None:
@@ -334,6 +368,7 @@ class RAAdvanced(commands.Cog):
         exemptions = self.store.data["exemptions"].get(gid, [])
         trusted = self.store.data["trusted_bots"].get(gid, [])
         auto_lock = bool(self.store.data["auto_lockdown"].get(gid, False))
+        on_duty = [key for key in self.store.data["staff_duty"] if key.startswith(gid + ":")]
         recent = "\n".join(f"• {e['kind']}: {e['description'][:90]}" for e in reversed(events)) or "No advanced alerts yet."
         embed = make_embed("R.A. Control Panel", "**Security:** Anti-Nuke • Webhook Guard • Role/Channel Tamper Monitor • Bot Watch\n"
             "**Protection:** Mention/Attachment Signals • Voice Raid Signals • Invite Audit\n"
@@ -341,7 +376,8 @@ class RAAdvanced(commands.Cog):
             "**Utilities:** Polls • Scheduled Messages • Auto-Replies • Server Snapshot • Evidence Export", LAVENDER)
         embed.add_field(name="Server status", value=f"Auto-lockdown: **{'ON' if auto_lock else 'OFF'}**\n"
             f"Nuke exemptions: **{len(exemptions)}** • Trusted bots: **{len(trusted)}**\n"
-            f"Open tickets tracked: **{sum(1 for k in self.store.data['tickets'] if k.startswith(gid + ':'))}**", inline=False)
+            f"Open tickets tracked: **{sum(1 for k in self.store.data['tickets'] if k.startswith(gid + ':'))}**\n"
+            f"Staff on duty: **{len(on_duty)}**", inline=False)
         embed.add_field(name="Recent advanced alerts", value=recent, inline=False)
         embed.add_field(name="Quick commands", value="!ra_audit • !ra_nuke_exempt add/remove @user • !ra_nuke_autolockdown on/off\n"
             "!ra_webhooks • !ra_invites • !ra_bots • !ra_export • !server_snapshot", inline=False)
@@ -459,6 +495,13 @@ class RAAdvanced(commands.Cog):
                 await self.log_event(member.guild, "Invite Used",
                     f"{member} ({member.id}) joined using invite code {invite.code}; uses: {invite.uses or 0}; "
                     f"inviter: {invite.inviter or 'unknown'}", LAVENDER)
+                decoy = self.store.data["decoy_invites"].get(invite.code)
+                if decoy:
+                    await self.log_event(member.guild, "DECOY INVITE TRIGGERED",
+                        f"{member} ({member.id}) joined using a tracked decoy invite.\n"
+                        f"Invite code: {invite.code}\nCreated by: {decoy.get('created_by', 'unknown')}\n"
+                        "This is an alert only; R.A. did not automatically punish the joining member.", AMBER,
+                        actor_id=member.id)
             self.invite_uses[member.guild.id] = now_uses
         except (discord.Forbidden, discord.HTTPException):
             pass
@@ -475,6 +518,9 @@ class RAAdvanced(commands.Cog):
         guild = self.bot.get_guild(invite.guild.id) if invite.guild else None
         if guild:
             await self.log_event(guild, "Invite Deleted", f"Invite {invite.code} was deleted.", LAVENDER)
+            if invite.code in self.store.data["decoy_invites"]:
+                self.store.data["decoy_invites"].pop(invite.code, None)
+                await self.store.save()
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -578,6 +624,44 @@ class RAAdvanced(commands.Cog):
         await self.store.save()
         await ctx.send(embed=make_embed("Trusted Bot List", f"{member.mention}: **{mode.lower()}** complete."))
 
+    @commands.command(name="ra_decoy_invite")
+    @commands.guild_only()
+    async def ra_decoy_invite(self, ctx: commands.Context, channel: discord.TextChannel | None = None) -> None:
+        target = channel or ctx.channel
+        if not isinstance(target, discord.TextChannel) or target.guild.id != ctx.guild.id:
+            await ctx.send("Choose a text channel in this server.")
+            return
+        try:
+            invite = await target.create_invite(
+                max_age=86400, max_uses=0, unique=True,
+                reason=f"R.A. decoy invite created by {ctx.author} ({ctx.author.id})",
+            )
+        except discord.Forbidden:
+            await ctx.send("I need Create Instant Invite in that channel.")
+            return
+        except discord.HTTPException:
+            await ctx.send("Discord could not create the decoy invite.")
+            return
+        self.store.data["decoy_invites"][invite.code] = {
+            "guild_id": ctx.guild.id, "channel_id": target.id,
+            "created_by": ctx.author.id, "created_at": utcnow().isoformat(),
+        }
+        self.store.data["decoy_invites"] = dict(list(self.store.data["decoy_invites"].items())[-100:])
+        await self.store.save()
+        await ctx.send(embed=make_embed("Decoy Invite Created",
+            f"Invite: {invite.url}\nDestination: {target.mention}\n"
+            "This invite expires in 24 hours. R.A. will alert if it is used; no joining member is automatically punished.",
+            AMBER))
+
+    @commands.command(name="ra_decoy_invites")
+    @commands.guild_only()
+    async def ra_decoy_invites(self, ctx: commands.Context) -> None:
+        records = [(code, data) for code, data in self.store.data["decoy_invites"].items()
+                   if int(data.get("guild_id", 0)) == ctx.guild.id]
+        lines = [f"• {code} — <#{data.get('channel_id')}> — created {data.get('created_at', 'unknown')}"
+                 for code, data in records[-25:]]
+        await ctx.send(embed=make_embed("Tracked Decoy Invites", "\n".join(lines) or "No active decoy invites are tracked.", LAVENDER))
+
     @commands.command(name="ra_webhooks")
     @commands.guild_only()
     async def ra_webhooks(self, ctx: commands.Context) -> None:
@@ -634,6 +718,29 @@ class RAAdvanced(commands.Cog):
     @commands.guild_only()
     async def staff_report_panel(self, ctx: commands.Context) -> None:
         await ctx.send(embed=make_embed("Private Staff Report", "Use this button to submit a private report to the configured R.A. log channel."), view=StaffSubmissionView(self, "report"))
+
+    @commands.command(name="staff_duty_panel")
+    @commands.guild_only()
+    async def staff_duty_panel(self, ctx: commands.Context) -> None:
+        await ctx.send(embed=make_embed("Staff Duty",
+            "Configured staff can use the button to toggle their on-duty status. "
+            "R.A. stores the start time and shows the active list to the owner."),
+            view=StaffDutyView(self))
+
+    @commands.command(name="staff_duty")
+    @commands.guild_only()
+    async def staff_duty(self, ctx: commands.Context) -> None:
+        prefix = f"{ctx.guild.id}:"
+        active = [(key.split(":", 1)[1], started) for key, started in self.store.data["staff_duty"].items()
+                  if key.startswith(prefix)]
+        lines = []
+        for user_id, started in active[:30]:
+            try:
+                dt = datetime.fromisoformat(started)
+                lines.append(f"• <@{user_id}> — on duty since {discord.utils.format_dt(dt, style='R')}")
+            except (TypeError, ValueError):
+                lines.append(f"• <@{user_id}> — on duty")
+        await ctx.send(embed=make_embed("Staff On Duty", "\n".join(lines) or "Nobody is currently marked on duty.", LAVENDER))
 
     @commands.command(name="staff_application_panel")
     @commands.guild_only()
@@ -785,6 +892,73 @@ class RAAdvanced(commands.Cog):
         details = "\n".join(f"• {event.get('description', 'Honeypot trigger')[:130]}" for event in reversed(recent))
         await ctx.send(embed=make_embed("Honeypot Analytics", f"**Total recorded triggers:** {len(events)}\n\n"
             f"{details or 'No honeypot triggers recorded.'}", LAVENDER))
+
+    @commands.command(name="ra_case_review")
+    @commands.guild_only()
+    async def ra_case_review(self, ctx: commands.Context, case_id: int, outcome: str, *, note: str = "No review note provided") -> None:
+        outcome = outcome.lower().strip()
+        if outcome not in {"confirmed", "dismissed", "revised"}:
+            await ctx.send("Usage: !ra_case_review <case_id> confirmed|dismissed|revised [note]")
+            return
+        feature_cog = self.bot.get_cog("RAFeatures")
+        if feature_cog is None:
+            await ctx.send("The moderation case store is unavailable.")
+            return
+        match = next((case for case in feature_cog.store.data.get("cases", [])
+                      if int(case.get("id", 0)) == case_id and int(case.get("guild_id", 0)) == ctx.guild.id), None)
+        if match is None:
+            await ctx.send("I couldn't find that case in this server.")
+            return
+        key = f"{ctx.guild.id}:{case_id}"
+        review = {"case_id": case_id, "outcome": outcome, "note": note[:700],
+                  "reviewer_id": ctx.author.id, "reviewed_at": utcnow().isoformat()}
+        self.store.data["case_reviews"][key] = review
+        await self.store.save()
+        await self.log_event(ctx.guild, "Moderation Case Reviewed",
+            f"Case #{case_id} was marked {outcome} by {ctx.author} ({ctx.author.id}).\n"
+            f"Review note: {note[:600]}\nOriginal action: {match.get('action', 'unknown')} for user {match.get('user_id', 'unknown')}.",
+            LAVENDER, actor_id=ctx.author.id)
+        await ctx.send(embed=make_embed("Case Review Saved",
+            f"Case #{case_id} marked {outcome}. This records a review; it does not automatically reverse bans, timeouts, or other sanctions.",
+            GREEN))
+
+    @commands.command(name="ra_incident_report")
+    @commands.guild_only()
+    async def ra_incident_report(self, ctx: commands.Context, *, title: str = "Security incident") -> None:
+        advanced_events = self.guild_events(ctx.guild.id, 100)
+        feature_cog = self.bot.get_cog("RAFeatures")
+        existing_events = []
+        cases = []
+        if feature_cog is not None:
+            existing_events = [e for e in feature_cog.store.data.get("security_events", [])
+                               if int(e.get("guild_id", 0)) == ctx.guild.id][-100:]
+            cases = [case for case in feature_cog.store.data.get("cases", [])
+                     if int(case.get("guild_id", 0)) == ctx.guild.id][-50:]
+        report = {"title": title[:140], "guild_id": ctx.guild.id, "generated_at": utcnow().isoformat(),
+                  "advanced_events": advanced_events, "security_events": existing_events, "moderation_cases": cases,
+                  "note": "Evidence summary assembled from R.A. records. Verify against Discord audit logs before drawing conclusions."}
+        payload = json.dumps(report, indent=2, ensure_ascii=False).encode("utf-8")
+        await ctx.send("Incident evidence summary attached. Keep it private and corroborate records against Discord's audit log.",
+                       file=discord.File(io.BytesIO(payload), filename=f"ra-incident-{ctx.guild.id}.json"))
+        await self.log_event(ctx.guild, "Incident Report Generated", f"Generated report: {title[:140]}", LAVENDER)
+
+    @commands.command(name="honeypot_export")
+    @commands.guild_only()
+    async def honeypot_export(self, ctx: commands.Context) -> None:
+        feature_cog = self.bot.get_cog("RAFeatures")
+        events = []
+        if feature_cog is not None:
+            events = [event for event in feature_cog.store.data.get("security_events", [])
+                      if int(event.get("guild_id", 0)) == ctx.guild.id and event.get("kind") == "honeypot"]
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(["timestamp", "user_id", "description", "details"])
+        for event in events:
+            writer.writerow([event.get("timestamp", ""), event.get("user_id", ""),
+                             event.get("description", ""), event.get("details", "")])
+        file = discord.File(io.BytesIO(output.getvalue().encode("utf-8-sig")),
+                            filename=f"ra-honeypot-{ctx.guild.id}.csv")
+        await ctx.send("Honeypot trigger export attached. Treat user IDs and message details as private moderation data.", file=file)
 
     @commands.command(name="ra_export")
     @commands.guild_only()
