@@ -566,6 +566,20 @@ class BitcoinPanelModal(discord.ui.Modal):
         )
         await interaction.followup.send(result, ephemeral=True)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        log.error(
+            "Unhandled exception while submitting a Bitcoin panel modal",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        message = "R.A. hit an error while handling the Bitcoin panel form. The traceback is in the bot logs."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not report Bitcoin modal failure to the owner")
+
 
 class BitcoinAddressBuyView(discord.ui.View):
     def __init__(self, cog: "RAAdvanced") -> None:
