@@ -46,6 +46,16 @@ OWNER_ID = required_int_env("OWNER_ID")
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
 WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0") or "0")
 GOODBYE_CHANNEL_ID = int(os.getenv("GOODBYE_CHANNEL_ID", "0") or "0")
+WELCOME_MESSAGE_TEMPLATE = os.getenv(
+    "WELCOME_MESSAGE_TEMPLATE",
+    "Welcome {user} to **{server}**!\\nWe're so happy you're here. Make yourself cozy. 💜",
+)
+GOODBYE_MESSAGE_TEMPLATE = os.getenv(
+    "GOODBYE_MESSAGE_TEMPLATE",
+    "**{user}** has left **{server}**. We wish them well. 🌷",
+)
+WELCOME_IMAGE_URL = os.getenv("WELCOME_IMAGE_URL", "").strip()
+GOODBYE_IMAGE_URL = os.getenv("GOODBYE_IMAGE_URL", "").strip()
 LEVEL_ROLE_MILESTONES = sorted({int(x) for x in os.getenv("LEVEL_ROLE_MILESTONES", "5,10,20,30,50").split(",") if x.strip().isdigit() and int(x) > 0})
 XP_COOLDOWN_SECONDS = 60
 XP_MIN_PER_MESSAGE = 8
@@ -567,13 +577,19 @@ async def on_member_join(member: discord.Member) -> None:
             log.exception("Could not auto-kick member %s.", member.id)
         return
 
-    welcome = make_embed(
-        "A New Star Arrived!",
-        f"Welcome {member.mention} to **{member.guild.name}**!\nWe're so happy you're here. Make yourself cozy. 💜",
-        color=LAVENDER,
-    )
+    try:
+        welcome_description = WELCOME_MESSAGE_TEMPLATE.format(
+            user=member.mention,
+            server=member.guild.name,
+            member_count=member.guild.member_count or "—",
+        )
+    except (KeyError, ValueError):
+        welcome_description = f"Welcome {member.mention} to **{member.guild.name}**! We're so happy you're here. 💜"
+    welcome = make_embed("A New Star Arrived!", welcome_description, color=LAVENDER)
     welcome.set_thumbnail(url=member.display_avatar.url)
     welcome.add_field(name="Member number", value=f"`{member.guild.member_count or '—'}`", inline=True)
+    if valid_http_url(WELCOME_IMAGE_URL):
+        welcome.set_image(url=WELCOME_IMAGE_URL)
     await send_in_channel(WELCOME_CHANNEL_ID, welcome)
 
 
@@ -581,12 +597,19 @@ async def on_member_join(member: discord.Member) -> None:
 async def on_member_remove(member: discord.Member) -> None:
     if member.bot:
         return
-    goodbye = make_embed(
-        "Until Next Time",
-        f"**{discord.utils.escape_markdown(str(member))}** has left **{member.guild.name}**.\nWe wish them well. 🌷",
-        color=SOFT_PURPLE,
-    )
+    safe_name = discord.utils.escape_markdown(str(member))
+    try:
+        goodbye_description = GOODBYE_MESSAGE_TEMPLATE.format(
+            user=safe_name,
+            server=member.guild.name,
+            member_count=member.guild.member_count or "—",
+        )
+    except (KeyError, ValueError):
+        goodbye_description = f"**{safe_name}** has left **{member.guild.name}**. We wish them well. 🌷"
+    goodbye = make_embed("Until Next Time", goodbye_description, color=SOFT_PURPLE)
     goodbye.set_thumbnail(url=member.display_avatar.url)
+    if valid_http_url(GOODBYE_IMAGE_URL):
+        goodbye.set_image(url=GOODBYE_IMAGE_URL)
     await send_in_channel(GOODBYE_CHANNEL_ID, goodbye)
 
 
