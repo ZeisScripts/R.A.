@@ -48,7 +48,7 @@ WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0") or "0")
 GOODBYE_CHANNEL_ID = int(os.getenv("GOODBYE_CHANNEL_ID", "0") or "0")
 WELCOME_MESSAGE_TEMPLATE = os.getenv(
     "WELCOME_MESSAGE_TEMPLATE",
-    "Welcome {user} to **{server}**!\\nWe're so happy you're here. Make yourself cozy. 💜",
+    "Welcome {user} to **{server}**!\nWe're so happy you're here. Make yourself cozy. 💜",
 )
 GOODBYE_MESSAGE_TEMPLATE = os.getenv(
     "GOODBYE_MESSAGE_TEMPLATE",
