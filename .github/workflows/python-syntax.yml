@@ -19,6 +19,6 @@ jobs:
       - name: Install bot dependencies
         run: pip install -r requirements.txt
       - name: Compile bot modules
-        run: python -m py_compile bot.py ra_features.py
+        run: python -m py_compile bot.py ra_features.py ra_advanced.py
       - name: Import feature module
-        run: python -c "import ra_features; print('R.A. feature module loaded successfully')"
+        run: python -c "import ra_features, ra_advanced; print('R.A. feature modules loaded successfully')"
