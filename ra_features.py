@@ -585,15 +585,18 @@ class RAFeatures(commands.Cog):
     async def process_birthdays(self) -> None:
         today = utcnow().strftime("%m-%d")
         date_key = utcnow().strftime("%Y-%m-%d")
+        birthdays_by_guild: dict[int, list[int]] = defaultdict(list)
+
         for key, birthday in list(self.store.data["birthdays"].items()):
             if birthday != today:
                 continue
             try:
                 guild_id_text, user_id_text = key.split(":", 1)
-                guild_id = int(guild_id_text)
-                user_id = int(user_id_text)
+                birthdays_by_guild[int(guild_id_text)].append(int(user_id_text))
             except ValueError:
                 continue
+
+        for guild_id, user_ids in birthdays_by_guild.items():
             if self.store.data["birthday_announced"].get(str(guild_id)) == date_key:
                 continue
             channel_id = BIRTHDAY_CHANNEL_ID or WELCOME_CHANNEL_ID
@@ -601,12 +604,26 @@ class RAFeatures(commands.Cog):
             guild = self.bot.get_guild(guild_id)
             if channel is None or guild is None:
                 continue
-            member = guild.get_member(user_id)
-            display = member.mention if member else f"<@{user_id}>"
-            await channel.send(embed=make_embed("Happy Birthday!", f"Everyone wish {display} a wonderful birthday! 🎂", PINK))
+
+            mentions = []
+            for user_id in user_ids:
+                member = guild.get_member(user_id)
+                mentions.append(member.mention if member else f"<@{user_id}>")
+
+            names = ", ".join(mentions[:20])
+            if len(mentions) > 20:
+                names += f" and {len(mentions) - 20} more"
+            await channel.send(
+                embed=make_embed(
+                    "Happy Birthday!",
+                    f"Everyone wish {names} a wonderful birthday! 🎂",
+                    PINK,
+                )
+            )
             self.store.data["birthday_announced"][str(guild_id)] = date_key
             await self.store.save()
-            await self.record_event(guild_id, "birthday", "A birthday was announced.", user_id)
+            for user_id in user_ids:
+                await self.record_event(guild_id, "birthday", "A birthday was announced.", user_id)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
