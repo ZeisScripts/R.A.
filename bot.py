@@ -1049,6 +1049,8 @@ async def commands_list(ctx: commands.Context) -> None:
             "`!setup_panel` — post analysis request panel\n"
             "`!honeypot` — make this channel a honeypot\n"
             "`!honeypot_edit <delete|softkick|softban>` — configure its action\n"
+            "`!honeypot_exempt add|remove @user` — manage exemptions\n"
+            "`!honeypot_cooldown [seconds]` — tune repeat-trigger cooldown\n"
             "`!unhoneypot` — disable honeypot monitoring here\n"
             "`!rank [member]` — view a member's level\n"
             "`!leaderboard` — show the top 10 members\n"
