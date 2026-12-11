@@ -99,6 +99,8 @@ class BotState:
         self.whitelist_only = INITIAL_WHITELIST_ONLY
         # Channel ID -> action: delete, softkick, or softban.
         self.honeypot_channels: dict[int, str] = {}
+        self.honeypot_exemptions: set[int] = set()
+        self.honeypot_cooldown_seconds = 0
         # Keys are "guild_id:user_id"; values store lifetime XP.
         self.levels: dict[str, int] = {}
         self._lock = asyncio.Lock()
@@ -128,6 +130,12 @@ class BotState:
                     else "delete"
                     for channel_id, action in raw_honeypots.items()
                 }
+            self.honeypot_exemptions = {
+                int(user_id) for user_id in data.get("honeypot_exemptions", [])
+            }
+            self.honeypot_cooldown_seconds = max(
+                0, min(86400, int(data.get("honeypot_cooldown_seconds", 0)))
+            )
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             log.exception("Could not load state file %s: %s", self.path, exc)
             raise RuntimeError(
@@ -145,6 +153,8 @@ class BotState:
                     str(channel_id): action
                     for channel_id, action in self.honeypot_channels.items()
                 },
+                "honeypot_exemptions": sorted(self.honeypot_exemptions),
+                "honeypot_cooldown_seconds": self.honeypot_cooldown_seconds,
             }
             temporary_path = self.path.with_suffix(self.path.suffix + ".tmp")
 
@@ -362,6 +372,7 @@ async def health_check(_: web.Request) -> web.Response:
 
 # Per-process XP cooldowns keep chat spam from farming XP.
 xp_cooldowns: dict[str, float] = {}
+honeypot_trigger_times: dict[str, float] = {}
 
 
 async def handle_level_up(
@@ -450,8 +461,19 @@ async def on_message(message: discord.Message) -> None:
         and message.channel.id in state.honeypot_channels
         and not message.author.bot
         and message.author.id != OWNER_ID
+        and message.author.id not in state.honeypot_exemptions
     ):
         action = state.honeypot_channels.get(message.channel.id, "delete")
+        cooldown_key = f"{message.guild.id}:{message.author.id}"
+        now = asyncio.get_running_loop().time()
+        last_trigger = honeypot_trigger_times.get(cooldown_key, 0.0)
+        if state.honeypot_cooldown_seconds and now - last_trigger < state.honeypot_cooldown_seconds:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                log.exception("Could not delete a honeypot message during cooldown.")
+            return
+        honeypot_trigger_times[cooldown_key] = now
         observed_text = message.content.strip()
         if not observed_text:
             observed_text = f"[No text; {len(message.attachments)} attachment(s)]"
@@ -956,6 +978,44 @@ async def honeypot_edit(ctx: commands.Context, action: str | None = None) -> Non
         title="Honeypot Action Updated",
         description=f"Action for {channel.mention}: **{action}**.\n{descriptions[action]}",
     )
+
+
+@bot.command(name="honeypot_exempt")
+@commands.guild_only()
+async def honeypot_exempt(ctx: commands.Context, mode: str, user: discord.User) -> None:
+    mode = mode.lower().strip()
+    if user.id == OWNER_ID:
+        await ctx.send("The bot owner is already excluded from honeypot actions.")
+        return
+    if mode == "add":
+        state.honeypot_exemptions.add(user.id)
+    elif mode == "remove":
+        state.honeypot_exemptions.discard(user.id)
+    else:
+        await ctx.send("Usage: !honeypot_exempt add|remove @user")
+        return
+    await state.save()
+    await ctx.send(embed=make_embed("Honeypot Exemptions",
+        f"{user.mention} was {'added to' if mode == 'add' else 'removed from'} the exemption list.",
+        color=LAVENDER))
+
+
+@bot.command(name="honeypot_cooldown")
+@commands.guild_only()
+async def honeypot_cooldown(ctx: commands.Context, seconds: int | None = None) -> None:
+    if seconds is None:
+        await ctx.send(f"Current honeypot action cooldown: {state.honeypot_cooldown_seconds} seconds.\n"
+                       "Use !honeypot_cooldown 0 to disable or choose up to 86400 seconds.")
+        return
+    if not 0 <= seconds <= 86400:
+        await ctx.send("Choose a cooldown from 0 to 86400 seconds.")
+        return
+    state.honeypot_cooldown_seconds = seconds
+    await state.save()
+    await ctx.send(embed=make_embed("Honeypot Cooldown Updated",
+        f"Repeated triggers by the same member will still have their message deleted, "
+        f"but extra kick/ban actions and alerts are suppressed for {seconds} second(s).",
+        color=LAVENDER))
 
 
 # ─────────────────────────────────────────────────────────────
