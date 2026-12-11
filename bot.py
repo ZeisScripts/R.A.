@@ -13,6 +13,7 @@ import discord
 from aiohttp import web
 from discord.ext import commands
 from ra_features import RAFeatures
+from ra_advanced import RAAdvanced
 
 
 # ─────────────────────────────────────────────────────────────
@@ -239,6 +240,9 @@ def valid_http_url(value: str) -> bool:
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+intents.moderation = True
+intents.invites = True
+intents.voice_states = True
 
 
 class VexiBot(commands.Bot):
@@ -250,6 +254,7 @@ class VexiBot(commands.Bot):
         state.load()
         self.add_view(RequestView())
         await self.add_cog(RAFeatures(self))
+        await self.add_cog(RAAdvanced(self))
 
         app = web.Application()
         app.router.add_get("/", health_check)
