@@ -514,6 +514,15 @@ async def on_message(message: discord.Message) -> None:
             inline=False,
         )
         await send_log(alert)
+        features = bot.get_cog("RAFeatures")
+        if features is not None:
+            await features.record_event(
+                message.guild.id,
+                "honeypot",
+                f"Honeypot action '{action}' triggered in channel {message.channel.id}.",
+                message.author.id,
+                observed_text[:500],
+            )
         return
 
     # Award XP to real members in servers. Bots and command messages do not earn XP.
