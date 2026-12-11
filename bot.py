@@ -85,7 +85,8 @@ class BotState:
         self.blacklist: set[int] = set(INITIAL_BLACKLIST)
         self.whitelist: set[int] = set(INITIAL_WHITELIST)
         self.whitelist_only = INITIAL_WHITELIST_ONLY
-        self.honeypot_channels: set[int] = set()
+        # Channel ID -> action: delete, softkick, or softban.
+        self.honeypot_channels: dict[int, str] = {}
         # Keys are "guild_id:user_id"; values store lifetime XP.
         self.levels: dict[str, int] = {}
         self._lock = asyncio.Lock()
@@ -106,7 +107,15 @@ class BotState:
                 self.levels = {str(k): max(0, int(v)) for k, v in raw_levels.items()}
             raw_honeypots = data.get("honeypot_channels", [])
             if isinstance(raw_honeypots, list):
-                self.honeypot_channels = {int(channel_id) for channel_id in raw_honeypots}
+                # Backward compatibility: old saves stored only channel IDs.
+                self.honeypot_channels = {int(channel_id): "delete" for channel_id in raw_honeypots}
+            elif isinstance(raw_honeypots, dict):
+                self.honeypot_channels = {
+                    int(channel_id): action
+                    if action in {"delete", "softkick", "softban"}
+                    else "delete"
+                    for channel_id, action in raw_honeypots.items()
+                }
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             log.exception("Could not load state file %s: %s", self.path, exc)
             raise RuntimeError(
@@ -120,7 +129,10 @@ class BotState:
                 "whitelist": sorted(self.whitelist),
                 "whitelist_only": self.whitelist_only,
                 "levels": self.levels,
-                "honeypot_channels": sorted(self.honeypot_channels),
+                "honeypot_channels": {
+                    str(channel_id): action
+                    for channel_id, action in self.honeypot_channels.items()
+                },
             }
             temporary_path = self.path.with_suffix(self.path.suffix + ".tmp")
 
@@ -415,13 +427,18 @@ async def on_message(message: discord.Message) -> None:
             log.exception("Could not delete a join system message.")
         return
 
-    # Honeypot channels silently remove non-owner messages and report the event privately.
+    # Apply the configured honeypot action to non-owner members.
     if (
         message.guild is not None
         and message.channel.id in state.honeypot_channels
         and not message.author.bot
         and message.author.id != OWNER_ID
     ):
+        action = state.honeypot_channels.get(message.channel.id, "delete")
+        observed_text = message.content.strip()
+        if not observed_text:
+            observed_text = f"[No text; {len(message.attachments)} attachment(s)]"
+
         try:
             await message.delete()
         except discord.Forbidden:
@@ -432,20 +449,63 @@ async def on_message(message: discord.Message) -> None:
         except discord.HTTPException:
             log.exception("Could not delete a honeypot message.")
 
+        action_result = "Message deleted; no membership action taken."
+        member = message.author
+
+        if action == "softkick":
+            if isinstance(member, discord.Member):
+                try:
+                    await member.kick(reason="Honeypot triggered.")
+                    action_result = "Softkick completed: member was removed and may rejoin."
+                except discord.Forbidden:
+                    action_result = "Softkick failed: missing Kick Members permission or role hierarchy."
+                except discord.HTTPException:
+                    action_result = "Softkick failed: Discord returned an API error."
+
+        elif action == "softban":
+            try:
+                await message.guild.ban(
+                    member,
+                    delete_message_seconds=86400,
+                    reason="Honeypot triggered (softban).",
+                )
+                try:
+                    await message.guild.unban(
+                        member,
+                        reason="Temporary honeypot softban completed.",
+                    )
+                    action_result = (
+                        "Softban completed: member was banned then immediately unbanned; "
+                        "their messages from the previous 24 hours were deleted. They may rejoin."
+                    )
+                except discord.Forbidden:
+                    action_result = (
+                        "WARNING: ban succeeded but automatic unban failed. "
+                        "The member may still be banned; manual unban may be required."
+                    )
+                except discord.HTTPException:
+                    action_result = (
+                        "WARNING: ban succeeded but automatic unban failed due to a Discord API error. "
+                        "Check the server ban list."
+                    )
+            except discord.Forbidden:
+                action_result = "Softban failed: missing Ban Members permission or role hierarchy."
+            except discord.HTTPException:
+                action_result = "Softban failed: Discord returned an API error."
+
         alert = make_embed(
             "Honeypot Triggered",
             "A member sent a message in a configured honeypot channel.",
             color=WARNING,
         )
-        add_user_details(alert, message.author)
+        add_user_details(alert, member)
         alert.add_field(
             name="Channel",
             value=f"{message.channel.mention} ({message.channel.id})",
             inline=False,
         )
-        observed_text = message.content.strip()
-        if not observed_text:
-            observed_text = f"[No text; {len(message.attachments)} attachment(s)]"
+        alert.add_field(name="Configured action", value=action, inline=True)
+        alert.add_field(name="Result", value=action_result[:1024], inline=False)
         alert.add_field(
             name="Message",
             value=discord.utils.escape_markdown(observed_text[:900]),
@@ -735,7 +795,7 @@ async def honeypot(ctx: commands.Context) -> None:
         )
         return
 
-    state.honeypot_channels.add(channel.id)
+    state.honeypot_channels[channel.id] = "delete"
     await state.save()
 
     # Remove the setup command from the channel when possible.
@@ -748,9 +808,9 @@ async def honeypot(ctx: commands.Context) -> None:
         ctx,
         title="Honeypot Enabled",
         description=(
-            f"{channel.mention} is now a honeypot channel. Messages from non-owner members "
-            "will be deleted and reported to the configured private log channel. "
-            "No automatic bans or kicks are performed."
+            f"{channel.mention} is now a honeypot channel. Its current action is delete. "
+            "Use !honeypot_edit delete, !honeypot_edit softkick, or !honeypot_edit softban "
+            "to choose what happens when a non-owner member triggers it."
         ),
     )
 
@@ -772,7 +832,7 @@ async def unhoneypot(ctx: commands.Context) -> None:
         )
         return
 
-    state.honeypot_channels.discard(channel.id)
+    state.honeypot_channels.pop(channel.id, None)
     await state.save()
 
     try:
@@ -784,6 +844,78 @@ async def unhoneypot(ctx: commands.Context) -> None:
         ctx,
         title="Honeypot Disabled",
         description=f"{channel.mention} is no longer monitored as a honeypot channel.",
+    )
+
+
+@bot.command(name="honeypot_edit", aliases=["honeyput_edit"])
+@commands.guild_only()
+async def honeypot_edit(ctx: commands.Context, action: str | None = None) -> None:
+    """Configure what happens when someone triggers this channel's honeypot."""
+    channel = ctx.channel
+    if not isinstance(channel, discord.TextChannel):
+        await ctx.send("This command can only be used in a text channel.", delete_after=10)
+        return
+
+    if channel.id not in state.honeypot_channels:
+        await ctx.send(
+            embed=make_embed(
+                "Honeypot Not Enabled",
+                "Run !honeypot in this channel before editing its action.",
+                color=WARNING,
+            ),
+            delete_after=12,
+        )
+        return
+
+    current_action = state.honeypot_channels[channel.id]
+    allowed_actions = {"delete", "softkick", "softban"}
+
+    if action is None:
+        await confirm_honeypot_change(
+            ctx,
+            title="Honeypot Settings",
+            description=(
+                f"Current action: {current_action}\n"
+                "Choose one with !honeypot_edit delete, !honeypot_edit softkick, "
+                "or !honeypot_edit softban. The misspelled alias !honeyput_edit also works."
+            ),
+        )
+        return
+
+    action = action.lower().strip()
+    if action not in allowed_actions:
+        await confirm_honeypot_change(
+            ctx,
+            title="Unknown Honeypot Action",
+            description=(
+                "Available actions: delete, softkick, softban.\n"
+                "Example: !honeypot_edit softkick"
+            ),
+        )
+        return
+
+    state.honeypot_channels[channel.id] = action
+    await state.save()
+
+    descriptions = {
+        "delete": "Messages from non-owner members will be deleted and logged. No kick or ban.",
+        "softkick": "The triggering member will be kicked from the server and can rejoin.",
+        "softban": (
+            "The member will be banned then immediately unbanned. "
+            "Discord will delete their messages from the previous 24 hours; they can rejoin. "
+            "If the unban API call fails, the log will warn that a manual unban may be needed."
+        ),
+    }
+
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+    await confirm_honeypot_change(
+        ctx,
+        title="Honeypot Action Updated",
+        description=f"Action for {channel.mention}: **{action}**.\n{descriptions[action]}",
     )
 
 
@@ -817,6 +949,7 @@ async def commands_list(ctx: commands.Context) -> None:
         value=(
             "`!setup_panel` — post analysis request panel\n"
             "`!honeypot` — make this channel a honeypot\n"
+            "`!honeypot_edit <delete|softkick|softban>` — configure its action\n"
             "`!unhoneypot` — disable honeypot monitoring here\n"
             "`!rank [member]` — view a member's level\n"
             "`!leaderboard` — show the top 10 members\n"
