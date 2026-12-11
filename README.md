@@ -24,6 +24,9 @@ Recommended:
 | `GOODBYE_CHANNEL_ID` | Goodbye message channel |
 | `DATA_FILE` | Existing bot state JSON file; defaults to `bot_data.json` |
 | `RA_DATA_FILE` | R.A. feature state JSON file; defaults to `ra_features.json` |
+| `RA_ADVANCED_DATA_FILE` | Advanced security and management state; defaults to `ra_advanced.json` |
+| `RA_STAFF_ROLE_ID` | Optional staff role that can view and close private support tickets |
+| `RA_TICKET_CATEGORY_ID` | Optional category ID where R.A. creates support tickets |
 
 Optional community channels:
 
@@ -40,7 +43,7 @@ Optional welcome customization:
 - `GOODBYE_MESSAGE_TEMPLATE`: placeholders `{user}`, `{server}`, and `{member_count}`.
 - `WELCOME_IMAGE_URL` and `GOODBYE_IMAGE_URL`: optional HTTP(S) image URLs.
 
-For persistent deployments, put both JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json` and `RA_DATA_FILE=/var/data/ra_features.json`.
+For persistent deployments, put all three JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json`, `RA_DATA_FILE=/var/data/ra_features.json`, and `RA_ADVANCED_DATA_FILE=/var/data/ra_advanced.json`.
 
 ## Commands
 
@@ -90,6 +93,38 @@ Durations support values such as `30m`, `12h`, `7d`, `1w`, and combinations such
 - `!giveaway <duration> <prize>` — create a reaction-entry giveaway.
 - Starboard reposts a message after it receives 3 ⭐ reactions, if `STARBOARD_CHANNEL_ID` is set.
 
+
+### R.A. Advanced Control Panel and Security
+
+- `!ra` — open the interactive R.A. control panel. Buttons provide the overview, read-only permission audit, recent event archive, and honeypot analytics.
+- `!ra_audit` / `!permission_audit` — inspect risky role permissions and public channel overwrites. This is read-only.
+- `!ra_nuke_exempt add|remove @member` — exclude a trusted administrator from anti-nuke burst alerts.
+- `!ra_nuke_autolockdown on|off` — opt this server into automatic reversible lockdown after a detected burst. It is **off by default**.
+- `!ra_trust_bot add|remove @bot` and `!ra_bots` — maintain and review the trusted bot list.
+- `!ra_webhooks` — list webhook names, IDs, creators, and channels. Secret URLs and tokens are never displayed or stored.
+- `!ra_invites` — inspect active invite codes and usage.
+- `!ra_export` — export R.A. security events, staff notes, and staff submissions as JSON.
+- `!server_snapshot` — export a read-only server inventory of roles and channels. This is not an automatic restore script.
+- `!member_stats`, `!honeypot_stats`, `!staff_activity [@member]` — server, honeypot, and moderation activity summaries.
+
+Anti-Nuke watches audit-log actions such as channel/role deletion, bans, webhook changes, role/channel edits, overwrites, and bot additions. Three sensitive changes by the same actor within 25 seconds generate a warning. R.A. does **not** automatically ban, kick, or strip the actor's roles. The optional auto-lockdown setting only attempts the existing reversible channel lockdown and should be enabled only after reviewing the server's admin workflow. The bot owner is excluded from burst triggers; use the exemption command for additional trusted administrators.
+
+Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create/delete/use signals, mass-mention signals, suspicious executable-attachment signals, and voice-join burst signals all log alerts without automatically punishing members. Invite attribution is best-effort and depends on invite permissions and available invite data.
+
+### Staff, Tickets, and Server Utilities
+
+- `!staff_report_panel` — post a button that lets members send a private staff report.
+- `!staff_application_panel` — post a staff application form.
+- `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
+- `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
+- `!autoreply_add keyword | response` / `!autoreply_remove keyword` — configure simple keyword replies.
+- `!schedule_message 30m #channel message` — schedule a message up to 30 days ahead.
+- `!poll 1h | question | option 1 | option 2` — start a reaction poll with two to five choices, up to seven days.
+
+All prefix commands, including these setup and management commands, remain owner-only through the existing global `OWNER_ID` check. Public ticket, application, and report buttons are available to members; their callbacks enforce the appropriate user/staff permissions.
+
+Staff applications and reports are sent to `LOG_CHANNEL_ID`. Keep that channel private and restrict access to trusted staff. The JSON state file and `!ra_export` may contain sensitive staff notes and submissions; store and share them carefully.
+
 ## What the automated detections mean
 
 - **Anti-raid:** join-rate heuristic; automatic lockdown is reversible with `!lockdown off`.
@@ -101,13 +136,16 @@ Durations support values such as `30m`, `12h`, `7d`, `1w`, and combinations such
 
 ## Discord permissions and intents
 
-Enable **Server Members Intent** and **Message Content Intent** in the Discord Developer Portal.
+Enable **Server Members Intent** and **Message Content Intent** in the Discord Developer Portal. R.A. also enables the Moderation, Invites, and Voice States gateway intents in code for audit-log, invite, and voice monitoring.
 
 Recommended bot permissions:
 - View Channels, Send Messages, Embed Links, Read Message History
 - Manage Messages, Add Reactions
 - Kick Members, Ban Members, Moderate Members
-- Manage Channels and Manage Roles (lockdown and role features)
+- Manage Channels and Manage Roles (lockdown, tickets, and role features)
+- View Audit Log (anti-nuke/audit monitoring)
+- Manage Webhooks (webhook inventory and change monitoring)
+- Manage Server (invite inventory and invite-use attribution, where available)
 
 For reaction roles and level roles, move the bot's highest role above every role it needs to assign. For softban/temporary bans it needs Ban Members; for timeouts it needs Moderate Members.
 
