@@ -66,6 +66,10 @@ The automatic raid detector counts joins over a rolling 30-second window. Profil
 - `!honeypot_edit delete|softkick|softban` — choose the channel's action.
 - `!honeyput_edit` is supported as a spelling alias.
 - `!unhoneypot` — disable the current channel's honeypot.
+- `!honeypot_exempt add|remove @user` — exempt a trusted account from honeypot actions.
+- `!honeypot_cooldown [seconds]` — inspect or set a 0–86400 second repeat-trigger cooldown.
+
+The cooldown always deletes repeat messages, but suppresses repeated kick/ban actions and duplicate alerts for the same member during the selected interval. It defaults to 0 (disabled). Exemptions and the cooldown setting are saved in `bot_data.json`.
 
 Actions:
 - `delete`: delete the triggering message and log it.
@@ -103,9 +107,12 @@ Durations support values such as `30m`, `12h`, `7d`, `1w`, and combinations such
 - `!ra_trust_bot add|remove @bot` and `!ra_bots` — maintain and review the trusted bot list.
 - `!ra_webhooks` — list webhook names, IDs, creators, and channels. Secret URLs and tokens are never displayed or stored.
 - `!ra_invites` — inspect active invite codes and usage.
+- `!ra_decoy_invite [#channel]` / `!ra_decoy_invites` — create and review 24-hour decoy invites; a use produces an alert, not an automatic punishment.
+- `!ra_case_review <case_id> confirmed|dismissed|revised [note]` — record an owner review without silently reversing the original sanction.
+- `!ra_incident_report [title]` — bundle recent security events and moderation cases into a JSON incident summary.
 - `!ra_export` — export R.A. security events, staff notes, and staff submissions as JSON.
 - `!server_snapshot` — export a read-only server inventory of roles and channels. This is not an automatic restore script.
-- `!member_stats`, `!honeypot_stats`, `!staff_activity [@member]` — server, honeypot, and moderation activity summaries.
+- `!member_stats`, `!honeypot_stats`, `!honeypot_export`, `!staff_activity [@member]` — server, honeypot, and moderation activity summaries/exports.
 
 Anti-Nuke watches audit-log actions such as channel/role deletion, bans, webhook changes, role/channel edits, overwrites, and bot additions. Three sensitive changes by the same actor within 25 seconds generate a warning. R.A. does **not** automatically ban, kick, or strip the actor's roles. The optional auto-lockdown setting only attempts the existing reversible channel lockdown and should be enabled only after reviewing the server's admin workflow. The bot owner is excluded from burst triggers; use the exemption command for additional trusted administrators.
 
@@ -115,6 +122,8 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 
 - `!staff_report_panel` — post a button that lets members send a private staff report.
 - `!staff_application_panel` — post a staff application form.
+- `!staff_duty_panel` — post a button for approved staff to toggle on/off duty.
+- `!staff_duty` — list members currently marked on duty.
 - `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
 - `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
 - `!autoreply_add keyword | response` / `!autoreply_remove keyword` — configure simple keyword replies.
