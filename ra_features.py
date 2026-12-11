@@ -1069,12 +1069,18 @@ class RAFeatures(commands.Cog):
                 "!appeal_panel; !suggestion_panel; !birthday_panel",
                 "!birthday_list; !birthday_remove @member",
                 "!reactionrole @role [emoji]; !giveaway 1h prize",
+                "!ra — interactive control panel; !ra_audit — read-only permission audit",
+                "!ra_nuke_exempt add|remove @member; !ra_nuke_autolockdown on|off",
+                "!ra_webhooks; !ra_invites; !ra_decoy_invite [#channel]; !ra_bots",
+                "!staff_duty_panel; !staff_duty; !ticket_panel; !staff_report_panel; !staff_application_panel",
+                "!ra_case_review ID confirmed|dismissed|revised; !ra_incident_report; !ra_export",
+                "!server_snapshot; !member_stats; !honeypot_stats; !honeypot_export",
             ]),
             LAVENDER,
         )
         embed.add_field(
             name="Configured through environment variables",
-            value="LOG_CHANNEL_ID, SUGGESTIONS_CHANNEL_ID, APPEALS_CHANNEL_ID, STARBOARD_CHANNEL_ID, BIRTHDAY_CHANNEL_ID",
+            value="LOG_CHANNEL_ID, SUGGESTIONS_CHANNEL_ID, APPEALS_CHANNEL_ID, STARBOARD_CHANNEL_ID, BIRTHDAY_CHANNEL_ID, RA_ADVANCED_DATA_FILE, RA_STAFF_ROLE_ID, RA_TICKET_CATEGORY_ID",
             inline=False,
         )
         await ctx.send(embed=embed)
