@@ -1,6 +1,10 @@
+import os
 import re
 import unittest
 from datetime import datetime, timedelta, timezone
+
+os.environ.setdefault("TOKEN", "unit-test-token")
+os.environ.setdefault("OWNER_ID", "1")
 
 from bot import (
     KEY_TIER_PREFIXES,
