@@ -14,6 +14,8 @@ Required environment variables:
 | --- | --- |
 | `TOKEN` | Discord bot token |
 | `OWNER_ID` | Discord user ID allowed to run prefix commands |
+| `SUPABASE_URL` | HTTPS URL of the Supabase project used for key storage |
+| `SUPABASE_SERVICE_KEY` | Supabase service-role key; keep secret and never expose it to Discord users |
 
 Recommended:
 
@@ -51,6 +53,12 @@ For persistent deployments, put all three JSON files on the host's persistent di
 ## Commands
 
 All prefix commands are restricted by the global `OWNER_ID` check. Members can still use the public buttons on suggestion, appeal, and birthday panels, react to giveaways/reaction roles, and earn XP.
+
+### Key generation
+
+- `!genkey` — DM the owner an interactive key generator, or use `/genkey` for an ephemeral panel. Select `Standard`, `Plus`, or `Premium`, then `7 Days`, `30 Days`, `90 Days`, or `Lifetime`. R.A. inserts the generated `SUNSET-STD-XXXX-XXXX`, `SUNSET-PLUS-XXXX-XXXX`, or `SUNSET-PREM-XXXX-XXXX` key into the Supabase `keys` table (`key_code`, `tier`, `expires_at`). Lifetime keys use `expires_at: null`. The owner ID is checked for both command entry and menu interactions.
+
+Configure `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Render's environment settings. The Supabase table must have `key_code`, `tier`, and nullable `expires_at` columns; make `key_code` unique. The service-role key is server-only and must never be placed in a client, message, or repository. The command requires network access to Supabase; it uses the existing `aiohttp` dependency.
 
 ### Security
 
