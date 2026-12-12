@@ -1558,7 +1558,7 @@ class RAAdvanced(commands.Cog):
             return
         await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
 
-            async def create_afk_payment_order(
+async def create_afk_payment_order(
         self,
         guild_id: int,
         user_id: int,
