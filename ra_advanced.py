@@ -29,6 +29,7 @@ TICKET_CATEGORY_ID = int(os.getenv("RA_TICKET_CATEGORY_ID", "0") or "0")
 UNVERIFIED_ROLE_ID = int(os.getenv("RA_UNVERIFIED_ROLE_ID", "1580955670780444824") or "0")
 VERIFIED_ROLE_ID = int(os.getenv("RA_VERIFIED_ROLE_ID", "1580955898724225064") or "0")
 VERIFICATION_MEMBER_ROLE_ID = int(os.getenv("RA_VERIFICATION_MEMBER_ROLE_ID", "1580955998041153587") or "0")
+AFK_PANEL_CHANNEL_ID = int(os.getenv("RA_AFK_PANEL_CHANNEL_ID", "1580583137254187190") or "0")
 STORE_PATH = Path(os.getenv("RA_ADVANCED_DATA_FILE", "ra_advanced.json"))
 PURPLE = discord.Color.from_rgb(139, 92, 246)
 LAVENDER = discord.Color.from_rgb(196, 181, 253)
@@ -289,6 +290,46 @@ def validate_payment_target(value: str) -> tuple[str, str]:
     return f"bitcoin:{address}", "bitcoin_uri"
 
 
+AFK_DURATION_OPTIONS = (
+    ("7-day", "7 days"),
+    ("30-day", "30 days"),
+    ("90-day", "90 days"),
+    ("lifetime", "Lifetime"),
+)
+AFK_TIER_OPTIONS = (
+    ("standard", "Standard"),
+    ("plus", "Plus"),
+    ("premium", "Premium"),
+)
+AFK_PAYMENT_URIS: dict[tuple[str, str], str] = {
+    ("7-day", "standard"): "bitcoin:bc1qt675mt8sq6ndyepf643tl27928cpz9z5ge33sw?amount=0.00005241",
+    ("7-day", "plus"): "bitcoin:bc1q930c20s9vud6zma2l37v355s6ys2mwu2gw3e55?amount=0.00009434",
+    ("7-day", "premium"): "bitcoin:bc1q2v6qvj3vg57dhmxlzhklpzlz0cfuwc4tevqdvt?amount=0.00014654",
+    ("30-day", "standard"): "bitcoin:bc1quumgg5zpvqs4sgrkevfp4y5hc5z8wq26kjdtxv?amount=0.00012558",
+    ("30-day", "plus"): "bitcoin:bc1q8y9wd7q6erkla37qwqumq0gwpzwkwnj9lee5yc?amount=0.00020944",
+    ("30-day", "premium"): "bitcoin:bc1qaldckdy0ap7xf55vpp05xuha5urtesg4qqfhcz?amount=0.00031452",
+    ("90-day", "standard"): "bitcoin:bc1qxtqvfgxfglrpmxzzwp3c9p7q7c73clnlncgqw6?amount=0.00025157",
+    ("90-day", "plus"): "bitcoin:bc1qmuhervxsguhxldra78fvptlpjz2jp422xa76zy?amount=0.00037747",
+    ("90-day", "premium"): "bitcoin:bc1qy4dlkk4dk70dalykupwqt6cw0ggfsw0kvy0cyc?amount=0.00052435",
+    ("lifetime", "standard"): "bitcoin:bc1qsnqqw8zarsaztctuvw88gjxq27vflwre952y3u?amount=0.00037747",
+    ("lifetime", "plus"): "bitcoin:bc1qdzn4d6v8ppsrxdug50xwmuuyu757v0me9jzzqz?amount=0.00052435",
+    ("lifetime", "premium"): "bitcoin:bc1qflse3p7e7aqgnn5sjue9v6rkp8fkfhaagemkaa?amount=0.00062899",
+}
+
+
+def afk_payment_details(duration: str, tier: str) -> tuple[str, str, str]:
+    """Return a validated Bitcoin URI, address, and exact BTC amount for a plan."""
+    try:
+        uri = normalize_bitcoin_uri(AFK_PAYMENT_URIS[(duration, tier)])
+    except KeyError as exc:
+        raise ValueError("Choose one of the listed durations and tiers.") from exc
+    parsed = urlsplit(uri)
+    amount = dict(parse_qsl(parsed.query)).get("amount")
+    if amount is None:
+        raise ValueError("This payment plan has no configured amount.")
+    return uri, parsed.path, amount
+
+
 class AdvancedStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -298,7 +339,7 @@ class AdvancedStore:
             "known_webhooks": {}, "staff_notes": {}, "staff_submissions": [],
             "tickets": {}, "autoreplies": {}, "scheduled_messages": [], "polls": [],
             "decoy_invites": {}, "staff_duty": {}, "case_reviews": {}, "bitcoin_panels": {},
-            "verification": {},
+            "verification": {}, "afk_panels": {},
         }
         self.load()
 
@@ -685,6 +726,146 @@ class BitcoinLinkBuyView(discord.ui.View):
         self.add_item(discord.ui.Button(label="Buy", style=discord.ButtonStyle.link, url=url))
 
 
+def build_afk_panel_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="✦ AFK Access ✦",
+        description=(
+            "Choose the access duration and tier that fit you. Your payment details are shown privately "
+            "after you select both options."
+        ),
+        color=GREEN,
+    )
+    embed.add_field(name="◷  Duration", value="7 days  •  30 days  •  90 days  •  Lifetime", inline=False)
+    embed.add_field(name="◆  Tier", value="Standard  •  Plus  •  Premium", inline=False)
+    embed.add_field(name="How it works", value="Press **Choose your plan**, then make one selection in each menu.", inline=False)
+    return embed
+
+
+def build_afk_selection_embed(duration: str | None = None, tier: str | None = None) -> discord.Embed:
+    duration_labels = dict(AFK_DURATION_OPTIONS)
+    tier_labels = dict(AFK_TIER_OPTIONS)
+    embed = discord.Embed(
+        title="Choose your AFK plan",
+        description="Select one duration and one tier. Your matching Bitcoin address appears when both are selected.",
+        color=GREEN,
+    )
+    embed.add_field(name="Duration", value=duration_labels.get(duration, "Choose below"), inline=True)
+    embed.add_field(name="Tier", value=tier_labels.get(tier, "Choose below"), inline=True)
+    return embed
+
+
+def build_afk_payment_embed(duration: str, tier: str) -> discord.Embed:
+    uri, address, amount = afk_payment_details(duration, tier)
+    duration_label = dict(AFK_DURATION_OPTIONS)[duration]
+    tier_label = dict(AFK_TIER_OPTIONS)[tier]
+    embed = discord.Embed(
+        title="Your AFK payment details",
+        description="Send the exact amount below to the Bitcoin address. These details are only visible to you.",
+        color=GREEN,
+    )
+    embed.add_field(name="Plan", value=f"{tier_label} • {duration_label}", inline=True)
+    embed.add_field(name="Amount", value=f"`{amount} BTC`", inline=True)
+    embed.add_field(name="Bitcoin address", value=f"```text\n{address}\n```", inline=False)
+    embed.add_field(name="Bitcoin payment URI", value=f"```text\n{uri}\n```", inline=False)
+    embed.add_field(
+        name="Payment note",
+        value="Wallet/provider handling depends on your device. This panel displays payment details; it does not detect payments or activate, renew, or expire access automatically.",
+        inline=False,
+    )
+    return embed
+
+
+class AFKPanelView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Choose your plan", style=discord.ButtonStyle.success, custom_id="ra:afk:choose")
+    async def choose_plan(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        guild = interaction.guild
+        message = interaction.message
+        panel = self.cog.store.data["afk_panels"].get(str(guild.id)) if guild else None
+        if guild is None or message is None or not isinstance(panel, dict) or int(panel.get("message_id", 0)) != message.id:
+            await interaction.response.send_message("This AFK panel is no longer active. Ask the server owner to run `!afk` again.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            embed=build_afk_selection_embed(),
+            view=AFKSelectionView(self.cog, guild.id, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        log.error("Unhandled AFK panel interaction", exc_info=(type(error), error, error.__traceback__))
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send("The AFK plan menu could not be opened. Please try again later.", ephemeral=True)
+            else:
+                await interaction.response.send_message("The AFK plan menu could not be opened. Please try again later.", ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not report AFK panel interaction failure")
+
+
+class AFKSelectionView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced", guild_id: int, user_id: int, *, timeout: float = 600) -> None:
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.duration: str | None = None
+        self.tier: str | None = None
+
+        self.duration_select = discord.ui.Select(
+            placeholder="Choose a duration",
+            options=[discord.SelectOption(label=label, value=value) for value, label in AFK_DURATION_OPTIONS],
+            min_values=1,
+            max_values=1,
+        )
+        self.duration_select.callback = self.choose_duration  # type: ignore[assignment]
+        self.tier_select = discord.ui.Select(
+            placeholder="Choose a tier",
+            options=[discord.SelectOption(label=label, value=value) for value, label in AFK_TIER_OPTIONS],
+            min_values=1,
+            max_values=1,
+        )
+        self.tier_select.callback = self.choose_tier  # type: ignore[assignment]
+        self.add_item(self.duration_select)
+        self.add_item(self.tier_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message("This plan menu belongs to another member.", ephemeral=True)
+            return False
+        return True
+
+    async def choose_duration(self, interaction: discord.Interaction) -> None:
+        self.duration = self.duration_select.values[0]
+        await self.update_selection(interaction)
+
+    async def choose_tier(self, interaction: discord.Interaction) -> None:
+        self.tier = self.tier_select.values[0]
+        await self.update_selection(interaction)
+
+    async def update_selection(self, interaction: discord.Interaction) -> None:
+        if self.duration and self.tier:
+            try:
+                embed = build_afk_payment_embed(self.duration, self.tier)
+            except ValueError:
+                log.exception("Invalid AFK payment plan selected: %s / %s", self.duration, self.tier)
+                await interaction.response.edit_message(
+                    content="Those payment details could not be validated. Contact the server owner.",
+                    embed=None,
+                    view=None,
+                )
+                return
+            await interaction.response.edit_message(content=None, embed=embed, view=None)
+            return
+        await interaction.response.edit_message(
+            content=None,
+            embed=build_afk_selection_embed(self.duration, self.tier),
+            view=self,
+        )
+
+
 class VerificationPanelView(discord.ui.View):
     def __init__(self, cog: "RAAdvanced") -> None:
         super().__init__(timeout=None)
@@ -860,6 +1041,9 @@ class RAAdvanced(commands.Cog):
         self.ticket_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.ticket_close_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.bitcoin_panel_lock = asyncio.Lock()
+        self.afk_panel_lock = asyncio.Lock()
+        self.afk_panel_lock = asyncio.Lock()
+        self.afk_panel_lock = asyncio.Lock()
         self.verification_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.captcha_challenges: dict[str, dict[str, Any]] = {}
         self.captcha_lockouts: dict[str, float] = {}
@@ -874,6 +1058,7 @@ class RAAdvanced(commands.Cog):
         self.bot.add_view(TicketCloseView(self))
         self.bot.add_view(BitcoinSetupView(self))
         self.bot.add_view(BitcoinAddressBuyView(self))
+        self.bot.add_view(AFKPanelView(self))
         self.bot.add_view(VerificationPanelView(self))
         self.bot.add_view(StaffSubmissionView(self, "report"))
         self.bot.add_view(StaffSubmissionView(self, "application"))
@@ -1197,6 +1382,117 @@ class RAAdvanced(commands.Cog):
                 await ctx.send("Channel permissions were restored, but the cleanup state could not be saved. Check the data file, then rerun `!remove_verification`.")
                 return
             await ctx.send("Verification has been removed and the saved channel permissions were restored.")
+
+    async def setup_afk_panel(self, ctx: commands.Context) -> None:
+        async with self.afk_panel_lock:
+            await self._setup_afk_panel_locked(ctx)
+
+    async def _setup_afk_panel_locked(self, ctx: commands.Context) -> None:
+        if ctx.guild is None:
+            await ctx.send("Run `!afk` inside the server that owns the AFK panel channel.")
+            return
+        if not AFK_PANEL_CHANNEL_ID:
+            await ctx.send("The AFK panel channel is not configured. Set `RA_AFK_PANEL_CHANNEL_ID` and restart the bot.")
+            return
+        target = self.bot.get_channel(AFK_PANEL_CHANNEL_ID)
+        if target is None:
+            try:
+                target = await self.bot.fetch_channel(AFK_PANEL_CHANNEL_ID)
+            except discord.NotFound:
+                await ctx.send(f"The configured AFK panel channel `{AFK_PANEL_CHANNEL_ID}` was not found.")
+                return
+            except discord.Forbidden:
+                await ctx.send("R.A. cannot access the configured AFK panel channel. Check View Channel permissions.")
+                return
+            except discord.HTTPException:
+                log.exception("Could not fetch AFK panel channel %s", AFK_PANEL_CHANNEL_ID)
+                await ctx.send("Discord could not load the AFK panel channel. Please try again later.")
+                return
+        if not isinstance(target, discord.TextChannel):
+            await ctx.send("The configured AFK panel channel must be a server text channel.")
+            return
+        if target.guild.id != ctx.guild.id:
+            await ctx.send("Run `!afk` in the same server as the configured AFK panel channel.")
+            return
+        me = target.guild.me
+        permissions = target.permissions_for(me) if me else None
+        if permissions is None or not permissions.view_channel or not permissions.send_messages or not permissions.embed_links:
+            await ctx.send("R.A. needs View Channel, Send Messages, and Embed Links in the AFK panel channel.")
+            return
+
+        guild_key = str(target.guild.id)
+        panels = self.store.data["afk_panels"]
+        old_record = panels.get(guild_key)
+        existing_message: discord.Message | None = None
+        if isinstance(old_record, dict):
+            try:
+                old_channel_id = int(old_record.get("channel_id", 0))
+                old_message_id = int(old_record.get("message_id", 0))
+            except (TypeError, ValueError):
+                old_channel_id = old_message_id = 0
+            if old_channel_id == target.id and old_message_id:
+                try:
+                    existing_message = await target.fetch_message(old_message_id)
+                except discord.NotFound:
+                    existing_message = None
+                except discord.Forbidden:
+                    await ctx.send("R.A. cannot read the saved AFK panel message. Enable Read Message History in the panel channel.")
+                    return
+                except discord.HTTPException:
+                    log.exception("Could not fetch saved AFK panel message %s", old_message_id)
+                    await ctx.send("Discord could not load the saved AFK panel. Please try again later.")
+                    return
+
+        if existing_message is not None:
+            try:
+                await existing_message.edit(embed=build_afk_panel_embed(), view=AFKPanelView(self))
+            except discord.Forbidden:
+                await ctx.send("R.A. cannot update the saved AFK panel. Check its channel permissions.")
+                return
+            except discord.HTTPException:
+                log.exception("Could not update AFK panel message %s", existing_message.id)
+                await ctx.send("Discord could not update the AFK panel. Please try again later.")
+                return
+            await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
+            return
+
+        try:
+            message = await target.send(
+                embed=build_afk_panel_embed(),
+                view=AFKPanelView(self),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.Forbidden:
+            await ctx.send("R.A. cannot post in the AFK panel channel. Check View Channel, Send Messages, and Embed Links permissions.")
+            return
+        except discord.HTTPException:
+            log.exception("Could not post AFK panel in channel %s", target.id)
+            await ctx.send("Discord could not post the AFK panel. Please try again later.")
+            return
+        panels[guild_key] = {
+            "guild_id": target.guild.id,
+            "channel_id": target.id,
+            "message_id": message.id,
+            "created_at": utcnow().isoformat(),
+        }
+        try:
+            await self.store.save()
+        except (OSError, TypeError, ValueError):
+            panels.pop(guild_key, None)
+            removed = True
+            try:
+                await message.delete(reason="AFK panel state could not be saved")
+            except discord.HTTPException:
+                removed = False
+                log.exception("Could not remove AFK panel %s after state-save failure", message.id)
+            log.exception("Could not save AFK panel state for guild %s", target.guild.id)
+            await ctx.send(
+                "R.A. could not save the AFK panel state. "
+                + ("The panel was removed; check the bot data file and try again." if removed
+                   else "Delete the untracked panel manually and check the bot data file.")
+            )
+            return
+        await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
 
     async def log_event(self, guild: discord.Guild, title: str, description: str,
                         color: discord.Color = PURPLE, *, actor_id: int | None = None) -> None:
@@ -1970,6 +2266,11 @@ class RAAdvanced(commands.Cog):
     @commands.guild_only()
     async def add_verification(self, ctx: commands.Context) -> None:
         await self.configure_verification(ctx)
+
+    @commands.command(name="afk")
+    @commands.guild_only()
+    async def afk(self, ctx: commands.Context) -> None:
+        await self.setup_afk_panel(ctx)
 
     @commands.command(name="remove_verification")
     @commands.guild_only()

@@ -7,6 +7,9 @@ from pathlib import Path
 import discord
 from PIL import Image
 from ra_advanced import (
+    AFK_PAYMENT_URIS,
+    AFKPanelView,
+    AFKSelectionView,
     AdvancedStore,
     BitcoinAddressBuyView,
     BitcoinLinkBuyView,
@@ -18,6 +21,7 @@ from ra_advanced import (
     TicketCloseView,
     TicketPanelView,
     bitcoin_panel_slug,
+    afk_payment_details,
     generate_captcha_code,
     generate_captcha_image,
     normalize_bitcoin_uri,
@@ -113,6 +117,26 @@ class BitcoinTargetTests(unittest.TestCase):
         self.assertIs(restored.read_message_history, True)
         self.assertIsNone(deserialize_role_overwrite(None))
 
+    def test_afk_plan_matrix_contains_twelve_valid_payment_uris(self):
+        self.assertEqual(len(AFK_PAYMENT_URIS), 12)
+        for (duration, tier), uri in AFK_PAYMENT_URIS.items():
+            with self.subTest(duration=duration, tier=tier):
+                normalized, address, amount = afk_payment_details(duration, tier)
+                self.assertEqual(normalized, uri)
+                self.assertTrue(address.startswith("bc1q"))
+                self.assertGreater(float(amount), 0)
+        self.assertEqual(afk_payment_details("30-day", "premium")[2], "0.00031452")
+        self.assertEqual(afk_payment_details("lifetime", "premium")[2], "0.00062899")
+
+    def test_afk_panel_persists_and_plan_selector_has_two_menus(self):
+        panel = AFKPanelView(None)
+        self.assertTrue(panel.is_persistent())
+        self.assertEqual(panel.children[0].custom_id, "ra:afk:choose")
+        selector = AFKSelectionView(None, 1, 2)
+        self.assertEqual(len(selector.children), 2)
+        self.assertEqual(len(selector.duration_select.options), 4)
+        self.assertEqual(len(selector.tier_select.options), 3)
+
 
 class AdvancedStoreCompatibilityTests(unittest.TestCase):
     def test_old_ticket_state_loads_and_new_panel_state_is_additive(self):
@@ -130,6 +154,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["staff_notes"], original["staff_notes"])
             self.assertEqual(store.data["bitcoin_panels"], original["bitcoin_panels"])
             self.assertEqual(store.data["verification"], {})
+            self.assertEqual(store.data["afk_panels"], {})
 
     def test_missing_panel_key_defaults_without_changing_legacy_ticket_shape(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -139,6 +164,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["tickets"], {"123:456": 789})
             self.assertEqual(store.data["bitcoin_panels"], {})
             self.assertEqual(store.data["verification"], {})
+            self.assertEqual(store.data["afk_panels"], {})
 
 
 if __name__ == "__main__":
