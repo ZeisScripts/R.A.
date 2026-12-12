@@ -5,10 +5,13 @@ import json
 import logging
 import os
 import random
+import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import aiohttp
 import discord
 from aiohttp import web
 from discord.ext import commands
@@ -39,11 +42,13 @@ def parse_id_list(raw: str) -> set[int]:
     return result
 
 
-TOKEN = os.getenv("TOKEN", "").strip()
+TOKEN = os.getenv("TOKEN", os.getenv("DISCORD_TOKEN", "")).strip()
 if not TOKEN:
-    raise RuntimeError("Missing TOKEN environment variable.")
+    raise RuntimeError("Missing TOKEN (or DISCORD_TOKEN) environment variable.")
 
 OWNER_ID = required_int_env("OWNER_ID")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
 WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0") or "0")
 GOODBYE_CHANNEL_ID = int(os.getenv("GOODBYE_CHANNEL_ID", "0") or "0")
@@ -265,6 +270,13 @@ class VexiBot(commands.Bot):
         self.add_view(RequestView())
         await self.add_cog(RAFeatures(self))
         await self.add_cog(RAAdvanced(self))
+
+        # Register hybrid application commands without creating another client or listener.
+        try:
+            synced = await self.tree.sync()
+            log.info("Synchronized %s application command(s).", len(synced))
+        except discord.HTTPException:
+            log.exception("Could not synchronize application commands; prefix commands remain available.")
 
         app = web.Application()
         app.router.add_get("/", health_check)
@@ -1237,6 +1249,241 @@ async def setup_panel(ctx: commands.Context) -> None:
     )
     embed.set_thumbnail(url=bot.user.display_avatar.url if bot.user else discord.Embed.Empty)
     await ctx.send(embed=embed, view=RequestView())
+
+
+
+# ─────────────────────────────────────────────────────────────
+# ✦ Supabase key generation
+# ─────────────────────────────────────────────────────────────
+
+KEY_TIER_PREFIXES = {
+    "Standard": "STD",
+    "Plus": "PLUS",
+    "Premium": "PREM",
+}
+KEY_EXPIRATIONS = {
+    "7 Days": timedelta(days=7),
+    "30 Days": timedelta(days=30),
+    "90 Days": timedelta(days=90),
+    "Lifetime": None,
+}
+KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_sunset_key(tier: str) -> str:
+    """Generate a cryptographically random SUNSET key for a supported tier."""
+    try:
+        prefix = KEY_TIER_PREFIXES[tier]
+    except KeyError as exc:
+        raise ValueError("Unsupported key tier.") from exc
+    groups = [
+        "".join(secrets.choice(KEY_ALPHABET) for _ in range(4))
+        for _ in range(2)
+    ]
+    return f"SUNSET-{prefix}-{'-'.join(groups)}"
+
+
+def calculate_key_expiration(
+    expiration: str,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """Return a UTC ISO-8601 timestamp, or None for lifetime keys."""
+    if expiration not in KEY_EXPIRATIONS:
+        raise ValueError("Unsupported key expiration.")
+    duration = KEY_EXPIRATIONS[expiration]
+    if duration is None:
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return (current.astimezone(timezone.utc) + duration).isoformat()
+
+
+async def insert_sunset_key(
+    tier: str,
+    expiration: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Insert a unique key into Supabase. Returns (key, expiry, error)."""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        return None, None, "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_KEY."
+    parsed = urlparse(SUPABASE_URL)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        return None, None, "SUPABASE_URL must be a valid HTTPS Supabase project URL."
+
+    try:
+        expires_at = calculate_key_expiration(expiration)
+    except ValueError as exc:
+        return None, None, str(exc)
+
+    endpoint = f"{SUPABASE_URL}/rest/v1/keys"
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=minimal",
+    }
+    timeout = aiohttp.ClientTimeout(total=15)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # A 409 means the generated key collided with an existing unique key;
+            # generate another value rather than returning a duplicate.
+            for _ in range(5):
+                key_code = generate_sunset_key(tier)
+                payload = {
+                    "key_code": key_code,
+                    "tier": tier,
+                    "expires_at": expires_at,
+                }
+                async with session.post(endpoint, json=payload, headers=headers) as response:
+                    if response.status in {200, 201, 204}:
+                        return key_code, expires_at, None
+                    if response.status == 409:
+                        continue
+                    response_text = (await response.text())[:350]
+                    log.error(
+                        "Supabase key insert failed with HTTP %s: %s",
+                        response.status,
+                        response_text,
+                    )
+                    return None, None, f"Supabase rejected the key (HTTP {response.status}). Check the table schema and service permissions."
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        log.exception("Could not reach Supabase while generating a key.")
+        return None, None, "Could not reach Supabase. Please try again."
+    return None, None, "Could not generate a unique key after several attempts."
+
+
+class GenKeyView(discord.ui.View):
+    """Owner-only two-select key generator; used ephemerally for slash commands."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=300)
+        self.selected_tier: str | None = None
+        self.selected_expiration: str | None = None
+
+        self.tier_select = discord.ui.Select(
+            placeholder="Choose a key tier…",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="Standard", value="Standard", description="STD key"),
+                discord.SelectOption(label="Plus", value="Plus", description="PLUS key"),
+                discord.SelectOption(label="Premium", value="Premium", description="PREM key"),
+            ],
+            custom_id="sunset:genkey:tier",
+        )
+        self.tier_select.callback = self.select_tier
+        self.add_item(self.tier_select)
+
+        self.expiration_select = discord.ui.Select(
+            placeholder="Choose an expiration…",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="7 Days", value="7 Days"),
+                discord.SelectOption(label="30 Days", value="30 Days"),
+                discord.SelectOption(label="90 Days", value="90 Days"),
+                discord.SelectOption(label="Lifetime", value="Lifetime"),
+            ],
+            custom_id="sunset:genkey:expiration",
+        )
+        self.expiration_select.callback = self.select_expiration
+        self.add_item(self.expiration_select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message(
+                "Only the configured bot owner can use this key generator.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def select_tier(self, interaction: discord.Interaction) -> None:
+        self.selected_tier = self.tier_select.values[0]
+        await self.process_selection(interaction)
+
+    async def select_expiration(self, interaction: discord.Interaction) -> None:
+        self.selected_expiration = self.expiration_select.values[0]
+        await self.process_selection(interaction)
+
+    async def process_selection(self, interaction: discord.Interaction) -> None:
+        if self.selected_tier is None or self.selected_expiration is None:
+            await interaction.response.edit_message(
+                content=(
+                    f"**Tier:** {self.selected_tier or 'Not selected'}\n"
+                    f"**Expiration:** {self.selected_expiration or 'Not selected'}\n\n"
+                    "Choose both dropdowns to generate the key."
+                ),
+                view=self,
+            )
+            return
+
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(
+            content="Both options selected! Generating your key and saving it to Supabase…",
+            view=self,
+        )
+
+        key_code, expires_at, error = await insert_sunset_key(
+            self.selected_tier,
+            self.selected_expiration,
+        )
+        if error or key_code is None:
+            await interaction.edit_original_response(
+                content=f"**Key generation failed:** {error or 'Unknown error'}",
+                view=self,
+            )
+            return
+
+        expiration_text = (
+            "Lifetime (no expiration)"
+            if expires_at is None
+            else f"{self.selected_expiration} — <t:{int(datetime.fromisoformat(expires_at).timestamp())}:F>"
+        )
+        await interaction.edit_original_response(
+            content=(
+                "✅ **Key generated and saved to Supabase!**\n"
+                f"**Key:** `{key_code}`\n"
+                f"**Tier:** {self.selected_tier}\n"
+                f"**Expiration:** {expiration_text}"
+            ),
+            view=self,
+        )
+
+
+@bot.hybrid_command(
+    name="genkey",
+    description="Generate and save a SUNSET access key",
+)
+async def genkey(ctx: commands.Context) -> None:
+    # Prefix commands are covered by owner_only_global; hybrid app commands
+    # are checked explicitly because they do not pass through that prefix check.
+    if ctx.author.id != OWNER_ID:
+        if ctx.interaction is not None:
+            await ctx.send("Only the configured bot owner can generate keys.", ephemeral=True)
+        else:
+            await ctx.send("Only the configured bot owner can generate keys.")
+        return
+
+    view = GenKeyView()
+    prompt = "Choose a tier and an expiration below. Both selections are required."
+    if ctx.interaction is not None:
+        await ctx.send(prompt, view=view, ephemeral=True)
+        return
+
+    # Discord does not support ephemeral responses to message-prefix commands.
+    # Keep !genkey private by sending its interactive panel to the owner's DMs.
+    try:
+        await ctx.author.send(prompt, view=view)
+        await ctx.message.add_reaction("📬")
+    except discord.Forbidden:
+        await ctx.send(
+            "I couldn't DM you. Enable DMs from this server, then run !genkey again. "
+            "Alternatively, use /genkey for an ephemeral dropdown panel."
+        )
 
 
 # ─────────────────────────────────────────────────────────────
