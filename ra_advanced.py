@@ -1558,7 +1558,7 @@ class RAAdvanced(commands.Cog):
             return
         await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
 
-        async def create_afk_payment_order(
+            async def create_afk_payment_order(
         self,
         guild_id: int,
         user_id: int,
@@ -1568,6 +1568,7 @@ class RAAdvanced(commands.Cog):
         if self.electrum is None:
             raise RuntimeError("Electrum zpub is not configured.")
         _, _, amount_btc = afk_payment_details(duration, tier)
+        # ... (all body lines indented 8 spaces, matching issue_afk_order_key below)
         amount_sat = afk_amount_satoshis(duration, tier)
         order_id = uuid4().hex
 
