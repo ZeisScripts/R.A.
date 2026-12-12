@@ -1,17 +1,25 @@
 import json
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
+import discord
+from PIL import Image
 from ra_advanced import (
     AdvancedStore,
     BitcoinAddressBuyView,
     BitcoinLinkBuyView,
     BitcoinPanelModal,
     BitcoinSetupView,
+    deserialize_role_overwrite,
+    VerificationCaptchaModal,
+    VerificationPanelView,
     TicketCloseView,
     TicketPanelView,
     bitcoin_panel_slug,
+    generate_captcha_code,
+    generate_captcha_image,
     normalize_bitcoin_uri,
     validate_bitcoin_address,
     validate_payment_target,
@@ -71,12 +79,39 @@ class BitcoinTargetTests(unittest.TestCase):
         self.assertTrue(TicketPanelView(None).is_persistent())
         self.assertTrue(TicketCloseView(None).is_persistent())
         self.assertTrue(BitcoinAddressBuyView(None).is_persistent())
+        self.assertTrue(VerificationPanelView(None).is_persistent())
         setup_payload = json.dumps(BitcoinSetupView(None).to_components(), ensure_ascii=True)
         buy_payload = json.dumps(BitcoinAddressBuyView(None).to_components(), ensure_ascii=True)
+        verify_payload = json.dumps(VerificationPanelView(None).to_components(), ensure_ascii=True)
         self.assertNotIn("emoji", setup_payload)
         self.assertNotIn("emoji", buy_payload)
+        self.assertIn("ra:verification:begin", verify_payload)
+        self.assertEqual(VerificationPanelView(None).children[0].label, "Verify")
+        self.assertEqual(VerificationPanelView(None).children[0].style.value, 3)
         link_view = BitcoinLinkBuyView("https://pay.example.test/")
         self.assertEqual(link_view.children[0].url, "https://pay.example.test/")
+        self.assertEqual(len(VerificationCaptchaModal(None, 1, 2).children), 1)
+
+    def test_captcha_code_charset_and_png_render(self):
+        code = generate_captcha_code()
+        self.assertEqual(len(code), 6)
+        self.assertNotIn("I", code)
+        self.assertNotIn("O", code)
+        image_bytes = generate_captcha_image(code)
+        self.assertTrue(image_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        image = Image.open(BytesIO(image_bytes))
+        self.assertEqual(image.size, (380, 150))
+        self.assertEqual(image.format, "PNG")
+
+    def test_permission_overwrite_backup_round_trips(self):
+        original = discord.PermissionOverwrite(view_channel=True, send_messages=False, read_message_history=True)
+        allow, deny = original.pair()
+        restored = deserialize_role_overwrite({"allow": allow.value, "deny": deny.value})
+        self.assertIsNotNone(restored)
+        self.assertIs(restored.view_channel, True)
+        self.assertIs(restored.send_messages, False)
+        self.assertIs(restored.read_message_history, True)
+        self.assertIsNone(deserialize_role_overwrite(None))
 
 
 class AdvancedStoreCompatibilityTests(unittest.TestCase):
@@ -94,6 +129,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["tickets"], original["tickets"])
             self.assertEqual(store.data["staff_notes"], original["staff_notes"])
             self.assertEqual(store.data["bitcoin_panels"], original["bitcoin_panels"])
+            self.assertEqual(store.data["verification"], {})
 
     def test_missing_panel_key_defaults_without_changing_legacy_ticket_shape(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -102,6 +138,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             store = AdvancedStore(path)
             self.assertEqual(store.data["tickets"], {"123:456": 789})
             self.assertEqual(store.data["bitcoin_panels"], {})
+            self.assertEqual(store.data["verification"], {})
 
 
 if __name__ == "__main__":

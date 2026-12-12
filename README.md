@@ -27,6 +27,9 @@ Recommended:
 | `RA_ADVANCED_DATA_FILE` | Advanced security and management state; defaults to `ra_advanced.json` |
 | `RA_STAFF_ROLE_ID` | Staff role that can view and close private support tickets; required to open tickets |
 | `RA_TICKET_CATEGORY_ID` | Optional category ID where R.A. creates support tickets |
+| `RA_UNVERIFIED_ROLE_ID` | Role assigned to new members while verification is active; defaults to `1580955670780444824` |
+| `RA_VERIFIED_ROLE_ID` | First role assigned after verification; defaults to `1580955898724225064` |
+| `RA_VERIFICATION_MEMBER_ROLE_ID` | Second role assigned after verification; defaults to `1580955998041153587` |
 
 Optional community channels:
 
@@ -43,7 +46,7 @@ Optional welcome customization:
 - `GOODBYE_MESSAGE_TEMPLATE`: placeholders `{user}`, `{server}`, and `{member_count}`.
 - `WELCOME_IMAGE_URL` and `GOODBYE_IMAGE_URL`: optional HTTP(S) image URLs.
 
-For persistent deployments, put all three JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json`, `RA_DATA_FILE=/var/data/ra_features.json`, and `RA_ADVANCED_DATA_FILE=/var/data/ra_advanced.json`. Ticket mappings and named Bitcoin panels are added to the existing `ra_advanced.json` format; existing ticket IDs and other state are retained.
+For persistent deployments, put all three JSON files on the host's persistent disk. For example, if the Render disk is mounted at `/var/data`, set `DATA_FILE=/var/data/bot_data.json`, `RA_DATA_FILE=/var/data/ra_features.json`, and `RA_ADVANCED_DATA_FILE=/var/data/ra_advanced.json`. Ticket mappings, named Bitcoin panels, and verification permission backups are added to the existing `ra_advanced.json` format; existing ticket IDs and other state are retained.
 
 ## Commands
 
@@ -127,6 +130,8 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 - `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
 - `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
 - `!ticket_close` — request closure of the current ticket; confirmation saves a transcript to `LOG_CHANNEL_ID` before deleting the channel.
+- `!add_verification` — in the chosen text channel, set up a green Verify panel and require image CAPTCHA verification for new members. The bot assigns the unverified role on join, denies that role channel visibility everywhere except this panel channel, then removes it and grants both verified roles after a correct CAPTCHA. It also applies the restriction to channels created while verification is active.
+- `!remove_verification` — restore the saved unverified-role channel overwrites and remove the panel. If cleanup reports failed channel IDs, restore the bot's Manage Channels permission and rerun the command.
 - `!setup_bitcoin` — post an owner-only setup workflow. Click its button to open a modal for a unique panel name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description.
 - `!edit_bitcoin <panel name>` — open the edit workflow for a saved panel in the current server. Panel names are matched case-insensitively after conversion to a safe slug.
 - `!autoreply_add keyword | response` / `!autoreply_remove keyword` — configure simple keyword replies.
@@ -136,6 +141,8 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 All prefix commands, including these setup and management commands, remain owner-only through the existing global `OWNER_ID` check. Prefix commands post a button workflow because Discord only accepts a modal as the direct response to an interaction; clicking the setup or edit button opens the modal. Payment panel buttons are public, while all create/edit form actions check `OWNER_ID` again.
 
 For tickets, configure `RA_STAFF_ROLE_ID`, `LOG_CHANNEL_ID`, and give the bot Manage Channels, View Channel, Send Messages, Read Message History, Attach Files, and Embed Links permissions. Tickets are private to the requester and configured staff role (server administrators can still bypass channel overwrites). Duplicate open tickets are blocked, ticket records and persistent buttons survive restarts, and a close confirmation creates a text transcript with message text and attachment links in the log channel before the bot deletes the ticket. Transcripts include up to the most recent 1,000 messages or 800,000 characters. If transcript logging or channel deletion fails, R.A. leaves the ticket open. `RA_TICKET_CATEGORY_ID` is optional.
+
+For verification, enable the Server Members Intent in the Discord Developer Portal. The bot needs Manage Roles and Manage Channels, and its highest role must be above all three verification roles. The configured unverified role must be assigned only to members who should remain gated; existing members are not bulk-assigned when setup runs. Discord's Administrator permission bypasses channel overwrites, so members with Administrator will not be gated. The bot stores the previous unverified-role overwrite for each channel before changing it, so `!remove_verification` can restore those saved values. Verification panels use an unbranded embed. The image challenge expires after five minutes, permits five attempts, and then pauses new attempts for five minutes. CAPTCHA images are rendered with Pillow.
 
 Payment destinations accept HTTPS URLs or validated Bitcoin mainnet addresses and BIP21 `bitcoin:` URIs. Other URL schemes are rejected. HTTPS destinations use a Discord link button. For an address or Bitcoin URI, Discord does not accept `bitcoin:` as a link-button URL, so the **Buy** button returns a private, copyable Bitcoin URI; opening or handing that URI to a wallet/provider depends on the user's device. R.A. only posts the destination and does not verify payments or issue refunds.
 

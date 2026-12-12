@@ -1074,6 +1074,7 @@ class RAFeatures(commands.Cog):
                 "!ra_webhooks; !ra_invites; !ra_decoy_invite [#channel]; !ra_bots",
                 "!staff_duty_panel; !staff_duty; !ticket_panel; !ticket_close; !staff_report_panel; !staff_application_panel",
                 "!setup_bitcoin; !edit_bitcoin <panel name> — configure or edit a named payment panel",
+                "!add_verification; !remove_verification — set up or restore member verification and channel access",
                 "!ra_case_review ID confirmed|dismissed|revised; !ra_incident_report; !ra_export",
                 "!server_snapshot; !member_stats; !honeypot_stats; !honeypot_export",
             ]),

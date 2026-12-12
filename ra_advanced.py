@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
+import secrets
+import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,12 +19,16 @@ from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import discord
+from PIL import Image, ImageDraw, ImageFont
 from discord.ext import commands, tasks
 
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
 STAFF_ROLE_ID = int(os.getenv("RA_STAFF_ROLE_ID", "0") or "0")
 TICKET_CATEGORY_ID = int(os.getenv("RA_TICKET_CATEGORY_ID", "0") or "0")
+UNVERIFIED_ROLE_ID = int(os.getenv("RA_UNVERIFIED_ROLE_ID", "1580955670780444824") or "0")
+VERIFIED_ROLE_ID = int(os.getenv("RA_VERIFIED_ROLE_ID", "1580955898724225064") or "0")
+VERIFICATION_MEMBER_ROLE_ID = int(os.getenv("RA_VERIFICATION_MEMBER_ROLE_ID", "1580955998041153587") or "0")
 STORE_PATH = Path(os.getenv("RA_ADVANCED_DATA_FILE", "ra_advanced.json"))
 PURPLE = discord.Color.from_rgb(139, 92, 246)
 LAVENDER = discord.Color.from_rgb(196, 181, 253)
@@ -65,6 +73,67 @@ def make_embed(title: str, description: str = "", color: discord.Color = PURPLE)
     embed = discord.Embed(title=f"✦ {title} ✦", description=description[:4000], color=color)
     embed.set_footer(text="R.A. • security and server control")
     return embed
+
+
+CAPTCHA_CHARACTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CAPTCHA_LIFETIME_SECONDS = 300
+CAPTCHA_MAX_ATTEMPTS = 5
+CAPTCHA_LOCKOUT_SECONDS = 300
+
+
+def generate_captcha_code(length: int = 6) -> str:
+    return "".join(secrets.choice(CAPTCHA_CHARACTERS) for _ in range(length))
+
+
+def generate_captcha_image(code: str) -> bytes:
+    """Render a distorted, noisy CAPTCHA image as PNG bytes."""
+    image = Image.new("RGB", (380, 150), (18, 26, 42))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((4, 4, 375, 145), radius=18, outline=(91, 104, 132), width=2)
+
+    # Background texture and crossing curves make simple OCR less reliable while
+    # keeping the short code readable for a person.
+    for _ in range(360):
+        x = secrets.randbelow(380)
+        y = secrets.randbelow(150)
+        shade = secrets.randbelow(65) + 35
+        draw.ellipse((x, y, x + 2, y + 2), fill=(shade, shade, min(255, shade + 28)))
+    for _ in range(7):
+        points = []
+        for x in range(-20, 410, 20):
+            y = secrets.randbelow(100) + 25 + int(12 * math.sin((x / 35) + secrets.randbelow(20) / 10))
+            points.append((x, y))
+        draw.line(points, fill=(secrets.randbelow(80) + 55, 85, 145), width=secrets.randbelow(3) + 1)
+
+    font = ImageFont.load_default(size=57)
+    for index, character in enumerate(code):
+        width = 64
+        layer = Image.new("RGBA", (width, 82), (0, 0, 0, 0))
+        layer_draw = ImageDraw.Draw(layer)
+        layer_draw.text((8, 3), character, font=font, fill=(245, 248, 255, 255), stroke_width=1,
+                        stroke_fill=(10, 15, 25, 255))
+        layer = layer.rotate(secrets.randbelow(31) - 15, resample=Image.Resampling.BICUBIC, expand=False)
+        image.paste(layer, (18 + index * 57, 34 + secrets.randbelow(15)), layer)
+
+    output = io.BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def serialize_role_overwrite(channel: discord.abc.GuildChannel, role: discord.Role) -> dict[str, int] | None:
+    for target, overwrite in channel.overwrites.items():
+        if isinstance(target, discord.Role) and target.id == role.id:
+            allow, deny = overwrite.pair()
+            return {"allow": allow.value, "deny": deny.value}
+    return None
+
+
+def deserialize_role_overwrite(value: dict[str, Any] | None) -> discord.PermissionOverwrite | None:
+    if value is None:
+        return None
+    allow = discord.Permissions(int(value["allow"]))
+    deny = discord.Permissions(int(value["deny"]))
+    return discord.PermissionOverwrite.from_pair(allow, deny)
 
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -229,6 +298,7 @@ class AdvancedStore:
             "known_webhooks": {}, "staff_notes": {}, "staff_submissions": [],
             "tickets": {}, "autoreplies": {}, "scheduled_messages": [], "polls": [],
             "decoy_invites": {}, "staff_duty": {}, "case_reviews": {}, "bitcoin_panels": {},
+            "verification": {},
         }
         self.load()
 
@@ -615,6 +685,80 @@ class BitcoinLinkBuyView(discord.ui.View):
         self.add_item(discord.ui.Button(label="Buy", style=discord.ButtonStyle.link, url=url))
 
 
+class VerificationPanelView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Verify", style=discord.ButtonStyle.success, emoji="✅", custom_id="ra:verification:begin")
+    async def verify(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog.begin_verification(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item[Any]) -> None:
+        log.error("Unhandled verification panel interaction", exc_info=(type(error), error, error.__traceback__))
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send("Verification could not start. Ask the server owner to check the bot logs.", ephemeral=True)
+            else:
+                await interaction.response.send_message("Verification could not start. Ask the server owner to check the bot logs.", ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not report verification panel interaction failure")
+
+
+class CaptchaEntryView(discord.ui.View):
+    def __init__(self, cog: "RAAdvanced", guild_id: int, user_id: int) -> None:
+        super().__init__(timeout=CAPTCHA_LIFETIME_SECONDS)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.user_id = user_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message("This CAPTCHA belongs to another member.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Enter code", style=discord.ButtonStyle.primary)
+    async def enter_code(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        challenge = self.cog.captcha_challenges.get(f"{self.guild_id}:{self.user_id}")
+        if not challenge or challenge["expires_at"] <= time.monotonic():
+            self.cog.captcha_challenges.pop(f"{self.guild_id}:{self.user_id}", None)
+            await interaction.response.send_message("That CAPTCHA expired. Click Verify again to get a new one.", ephemeral=True)
+            return
+        await interaction.response.send_modal(VerificationCaptchaModal(self.cog, self.guild_id, self.user_id))
+
+
+class VerificationCaptchaModal(discord.ui.Modal):
+    def __init__(self, cog: "RAAdvanced", guild_id: int, user_id: int) -> None:
+        super().__init__(title="Complete verification", timeout=CAPTCHA_LIFETIME_SECONDS)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.code_input = discord.ui.TextInput(
+            label="Type the six characters shown", placeholder="Letters and numbers", min_length=6,
+            max_length=12, required=True,
+        )
+        self.add_item(self.code_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id or interaction.guild_id != self.guild_id:
+            await interaction.response.send_message("This verification form belongs to another member.", ephemeral=True)
+            return
+        await self.cog.submit_verification(interaction, str(self.code_input.value))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        log.error("Unhandled CAPTCHA submission error for %s:%s", self.guild_id, self.user_id,
+                  exc_info=(type(error), error, error.__traceback__))
+        message = "Verification hit an internal error. Ask the server owner to check the bot logs."
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not report CAPTCHA submission failure")
+
+
 def build_bitcoin_panel_embed(record: dict[str, Any]) -> discord.Embed:
     panel_name = str(record.get("name", "Bitcoin Payment"))
     title = str(record.get("title", "")).strip() or panel_name
@@ -716,6 +860,10 @@ class RAAdvanced(commands.Cog):
         self.ticket_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.ticket_close_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.bitcoin_panel_lock = asyncio.Lock()
+        self.verification_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.captcha_challenges: dict[str, dict[str, Any]] = {}
+        self.captcha_lockouts: dict[str, float] = {}
+        self.captcha_user_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.nuke_windows: dict[tuple[int, int], deque[float]] = defaultdict(deque)
         self.voice_windows: dict[int, deque[float]] = defaultdict(deque)
         self.voice_alert_at: dict[int, float] = {}
@@ -726,6 +874,7 @@ class RAAdvanced(commands.Cog):
         self.bot.add_view(TicketCloseView(self))
         self.bot.add_view(BitcoinSetupView(self))
         self.bot.add_view(BitcoinAddressBuyView(self))
+        self.bot.add_view(VerificationPanelView(self))
         self.bot.add_view(StaffSubmissionView(self, "report"))
         self.bot.add_view(StaffSubmissionView(self, "application"))
         self.bot.add_view(StaffDutyView(self))
@@ -733,6 +882,321 @@ class RAAdvanced(commands.Cog):
 
     def cog_unload(self) -> None:
         self.maintenance.cancel()
+
+    def verification_config(self, guild_id: int) -> dict[str, Any] | None:
+        record = self.store.data["verification"].get(str(guild_id))
+        return record if isinstance(record, dict) else None
+
+    async def restore_verification_overwrites(
+        self, guild: discord.Guild, role: discord.Role, record: dict[str, Any],
+    ) -> list[int]:
+        failures: list[int] = []
+        snapshots = record.get("original_overwrites", {})
+        if not isinstance(snapshots, dict):
+            return [-1]
+        for raw_channel_id, original in snapshots.items():
+            try:
+                channel_id = int(raw_channel_id)
+            except (TypeError, ValueError):
+                failures.append(-1)
+                continue
+            channel = guild.get_channel(channel_id)
+            if channel is None:
+                # Deleted channels need no restoration; do not make cleanup fail.
+                continue
+            try:
+                overwrite = deserialize_role_overwrite(original)
+                await channel.set_permissions(
+                    role, overwrite=overwrite,
+                    reason="Restore channel permissions saved by the verification setup",
+                )
+            except (discord.Forbidden, discord.HTTPException, KeyError, TypeError, ValueError):
+                failures.append(channel_id)
+                log.exception("Could not restore verification overwrite in channel %s", channel_id)
+        return failures
+
+    async def begin_verification(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member) or interaction.message is None:
+            await interaction.response.send_message("Use the Verify button in the server verification channel.", ephemeral=True)
+            return
+        config = self.verification_config(guild.id)
+        try:
+            configured_message_id = int(config.get("panel_message_id", 0)) if config else 0
+            unverified_role_id = int(config["unverified_role_id"]) if config else 0
+        except (KeyError, TypeError, ValueError):
+            configured_message_id = 0
+            unverified_role_id = 0
+        if not config or config.get("status") != "active" or configured_message_id != interaction.message.id:
+            await interaction.response.send_message("Verification is not currently set up here. Ask the server owner for help.", ephemeral=True)
+            return
+        member = interaction.user
+        if not any(role.id == unverified_role_id for role in member.roles):
+            await interaction.response.send_message("You are already verified or do not have the unverified role.", ephemeral=True)
+            return
+        key = f"{guild.id}:{member.id}"
+        now = time.monotonic()
+        locked_until = self.captcha_lockouts.get(key, 0.0)
+        if locked_until > now:
+            remaining = max(1, int(locked_until - now))
+            await interaction.response.send_message(f"Too many incorrect attempts. Try again in about {remaining} seconds.", ephemeral=True)
+            return
+        challenge = self.captcha_challenges.get(key)
+        if not challenge or challenge["expires_at"] <= now:
+            challenge = {"code": generate_captcha_code(), "expires_at": now + CAPTCHA_LIFETIME_SECONDS, "attempts": 0}
+            self.captcha_challenges[key] = challenge
+        image_bytes = generate_captcha_image(challenge["code"])
+        embed = discord.Embed(
+            title="One quick check",
+            description="Read the six characters in the image, then enter them below. This code expires in five minutes.",
+            color=GREEN,
+        )
+        embed.set_image(url="attachment://verification-captcha.png")
+        await interaction.response.send_message(
+            embed=embed,
+            file=discord.File(io.BytesIO(image_bytes), filename="verification-captcha.png"),
+            view=CaptchaEntryView(self, guild.id, member.id),
+            ephemeral=True,
+        )
+
+    async def submit_verification(self, interaction: discord.Interaction, submitted_code: str) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            await interaction.response.send_message("Use this verification form in the server.", ephemeral=True)
+            return
+        key = f"{guild.id}:{member.id}"
+        async with self.captcha_user_locks[key]:
+            now = time.monotonic()
+            challenge = self.captcha_challenges.get(key)
+            if self.captcha_lockouts.get(key, 0.0) > now:
+                await interaction.response.send_message("Too many incorrect attempts. Please wait before trying again.", ephemeral=True)
+                return
+            if not challenge or challenge["expires_at"] <= now:
+                self.captcha_challenges.pop(key, None)
+                await interaction.response.send_message("That CAPTCHA expired. Click Verify again to get a new one.", ephemeral=True)
+                return
+            if not hmac.compare_digest(str(challenge["code"]), submitted_code.strip().upper()):
+                challenge["attempts"] += 1
+                if challenge["attempts"] >= CAPTCHA_MAX_ATTEMPTS:
+                    self.captcha_challenges.pop(key, None)
+                    self.captcha_lockouts[key] = now + CAPTCHA_LOCKOUT_SECONDS
+                    await interaction.response.send_message("That code was incorrect. Verification is paused for five minutes after five failed attempts.", ephemeral=True)
+                else:
+                    remaining = CAPTCHA_MAX_ATTEMPTS - challenge["attempts"]
+                    await interaction.response.send_message(f"That code did not match. Check the image and try again. Attempts remaining: {remaining}.", ephemeral=True)
+                return
+
+            config = self.verification_config(guild.id)
+            if not config or config.get("status") != "active":
+                await interaction.response.send_message("Verification is not currently active. Ask the server owner for help.", ephemeral=True)
+                return
+            try:
+                unverified = guild.get_role(int(config["unverified_role_id"]))
+                verified_roles = [guild.get_role(int(role_id)) for role_id in config["verified_role_ids"]]
+            except (KeyError, TypeError, ValueError):
+                unverified = None
+                verified_roles = []
+            if unverified is None or not verified_roles or any(role is None for role in verified_roles):
+                log.error("Verification roles are missing in guild %s", guild.id)
+                await interaction.response.send_message("The verification roles are missing. Ask the server owner to check the bot setup.", ephemeral=True)
+                return
+            if unverified not in member.roles:
+                self.captcha_challenges.pop(key, None)
+                await interaction.response.send_message("You are already verified.", ephemeral=True)
+                return
+            me = guild.me
+            if me is None or not me.guild_permissions.manage_roles or any(me.top_role <= role for role in [unverified, *verified_roles]):
+                await interaction.response.send_message("The bot cannot manage the verification roles. Ask the server owner to move its highest role above them and enable Manage Roles.", ephemeral=True)
+                return
+            try:
+                roles_to_add = [role for role in verified_roles if role not in member.roles]
+                if roles_to_add:
+                    await member.add_roles(*roles_to_add, reason="Completed server CAPTCHA verification")
+                await member.remove_roles(unverified, reason="Completed server CAPTCHA verification")
+            except discord.Forbidden:
+                log.exception("Discord denied verification role update for member %s in guild %s", member.id, guild.id)
+                await interaction.response.send_message("Discord could not update your roles. Ask the server owner to check the bot's role position and Manage Roles permission.", ephemeral=True)
+                return
+            except discord.HTTPException:
+                log.exception("Verification role update failed for member %s in guild %s", member.id, guild.id)
+                await interaction.response.send_message("Discord could not update your roles right now. Please try again later.", ephemeral=True)
+                return
+            self.captcha_challenges.pop(key, None)
+            self.captcha_lockouts.pop(key, None)
+            await interaction.response.send_message("Verification complete. You now have access to the server.", ephemeral=True)
+
+    async def configure_verification(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        channel = ctx.channel
+        if guild is None or not isinstance(channel, discord.TextChannel):
+            await ctx.send("Run `!add_verification` in the text channel that should show the verification panel.")
+            return
+        if not UNVERIFIED_ROLE_ID or not VERIFIED_ROLE_ID or not VERIFICATION_MEMBER_ROLE_ID:
+            await ctx.send("Verification role IDs are not configured. Check the three `RA_*ROLE_ID` settings.")
+            return
+        unverified = guild.get_role(UNVERIFIED_ROLE_ID)
+        verified_roles = [guild.get_role(VERIFIED_ROLE_ID), guild.get_role(VERIFICATION_MEMBER_ROLE_ID)]
+        if unverified is None or any(role is None for role in verified_roles):
+            await ctx.send("One or more configured verification roles do not exist in this server. Check the role IDs and rerun `!add_verification`.")
+            return
+        if unverified in verified_roles or len({role.id for role in verified_roles if role is not None}) != 2:
+            await ctx.send("The unverified role and the two verified roles must be three distinct roles.")
+            return
+        me = guild.me
+        if me is None or not me.guild_permissions.manage_roles or not me.guild_permissions.manage_channels:
+            await ctx.send("The bot needs Manage Roles and Manage Channels to configure verification.")
+            return
+        if any(me.top_role <= role for role in [unverified, *verified_roles]):
+            await ctx.send("Move the bot's highest role above the unverified role and both verified roles, then rerun `!add_verification`.")
+            return
+        channel_permissions = channel.permissions_for(me)
+        if not channel_permissions.view_channel or not channel_permissions.send_messages or not channel_permissions.embed_links:
+            await ctx.send("The bot needs View Channel, Send Messages, and Embed Links in the selected verification channel.")
+            return
+
+        async with self.verification_locks[guild.id]:
+            existing = self.verification_config(guild.id)
+            if existing is not None:
+                await ctx.send("Verification is already configured or needs recovery. Run `!remove_verification` before setting it up again.")
+                return
+            snapshots = {
+                str(guild_channel.id): serialize_role_overwrite(guild_channel, unverified)
+                for guild_channel in guild.channels
+            }
+            record: dict[str, Any] = {
+                "status": "applying",
+                "panel_channel_id": channel.id,
+                "panel_message_id": 0,
+                "unverified_role_id": unverified.id,
+                "verified_role_ids": [role.id for role in verified_roles],
+                "original_overwrites": snapshots,
+                "created_at": utcnow().isoformat(),
+            }
+            self.store.data["verification"][str(guild.id)] = record
+            try:
+                # Save the exact original role overwrites before touching channels,
+                # so a restart or partial API failure can be recovered safely.
+                await self.store.save()
+            except (OSError, TypeError, ValueError):
+                self.store.data["verification"].pop(str(guild.id), None)
+                log.exception("Could not save verification permission backups for guild %s", guild.id)
+                await ctx.send("R.A. could not save verification state, so no channel permissions were changed. Check the data file and try again.")
+                return
+
+            panel_message: discord.Message | None = None
+            try:
+                for guild_channel in guild.channels:
+                    overwrite = guild_channel.overwrites_for(unverified)
+                    overwrite.view_channel = guild_channel.id == channel.id
+                    if guild_channel.id == channel.id:
+                        overwrite.read_message_history = True
+                        overwrite.send_messages = False
+                    await guild_channel.set_permissions(
+                        unverified,
+                        overwrite=overwrite,
+                        reason="Restrict unverified members to the verification channel",
+                    )
+                panel = discord.Embed(
+                    title="🛡️ Verify your access",
+                    description=(
+                        "Welcome! Complete the quick image check below to unlock the server.\n\n"
+                        "Press **Verify**, enter the six characters shown, and your server roles will be updated automatically."
+                    ),
+                    color=GREEN,
+                )
+                if guild.icon:
+                    panel.set_author(name=f"{guild.name} • Access Portal", icon_url=guild.icon.url)
+                panel.add_field(name="①  Start", value="Press the green **Verify** button below.", inline=True)
+                panel.add_field(name="②  Confirm", value="Enter the six characters shown in your private check.", inline=True)
+                panel.add_field(name="③  Continue", value="Your member roles update as soon as the code is correct.", inline=True)
+                panel.add_field(name="Need a hand?", value="Contact a server moderator if anything does not work.", inline=False)
+                # Deliberately no branded footer on this public verification panel.
+                panel_message = await channel.send(embed=panel, view=VerificationPanelView(self))
+                record["panel_message_id"] = panel_message.id
+                record["status"] = "active"
+                await self.store.save()
+            except (discord.Forbidden, discord.HTTPException, OSError, TypeError, ValueError):
+                log.exception("Verification setup failed in guild %s channel %s", guild.id, channel.id)
+                if panel_message is not None:
+                    try:
+                        await panel_message.delete()
+                    except discord.HTTPException:
+                        log.exception("Could not remove incomplete verification panel %s", panel_message.id)
+                failures = await self.restore_verification_overwrites(guild, unverified, record)
+                if failures:
+                    record["status"] = "recovery_required"
+                    try:
+                        await self.store.save()
+                    except (OSError, TypeError, ValueError):
+                        log.exception("Could not persist verification recovery status for guild %s", guild.id)
+                    await ctx.send("Setup failed and some channel overwrites could not be restored. Fix the bot's Manage Channels permission, then run `!remove_verification` to retry cleanup. Failed channel IDs: " + ", ".join(map(str, failures[:20])))
+                else:
+                    self.store.data["verification"].pop(str(guild.id), None)
+                    try:
+                        await self.store.save()
+                    except (OSError, TypeError, ValueError):
+                        log.exception("Could not clear failed verification state for guild %s", guild.id)
+                    await ctx.send("Verification setup failed. The original channel permissions were restored; check the bot logs for details.")
+                return
+            await ctx.send(f"Verification is active. New members will only see {channel.mention} until they complete the image check. Use `!remove_verification` to restore the saved channel permissions.")
+
+    async def remove_verification(self, ctx: commands.Context) -> None:
+        guild = ctx.guild
+        if guild is None:
+            await ctx.send("Run this command inside the server.")
+            return
+        async with self.verification_locks[guild.id]:
+            record = self.verification_config(guild.id)
+            if record is None:
+                await ctx.send("Verification is not configured in this server.")
+                return
+            try:
+                unverified = guild.get_role(int(record["unverified_role_id"]))
+            except (KeyError, TypeError, ValueError):
+                unverified = None
+            if unverified is None:
+                await ctx.send("The saved unverified role no longer exists. Restore its channel overwrites manually or recreate the role before retrying cleanup.")
+                return
+            record["status"] = "restoring"
+            try:
+                await self.store.save()
+            except (OSError, TypeError, ValueError):
+                log.exception("Could not save verification restore status for guild %s", guild.id)
+                await ctx.send("R.A. could not save cleanup state, so it left channel permissions untouched.")
+                return
+            failures = await self.restore_verification_overwrites(guild, unverified, record)
+            if failures:
+                record["status"] = "recovery_required"
+                try:
+                    await self.store.save()
+                except (OSError, TypeError, ValueError):
+                    log.exception("Could not save incomplete verification cleanup for guild %s", guild.id)
+                await ctx.send("Some saved channel overwrites could not be restored. Fix Manage Channels and retry `!remove_verification`. Failed channel IDs: " + ", ".join(map(str, failures[:20])))
+                return
+            try:
+                panel_channel_id = int(record.get("panel_channel_id", 0))
+                panel_id = int(record.get("panel_message_id", 0) or 0)
+            except (TypeError, ValueError):
+                panel_channel_id = 0
+                panel_id = 0
+            panel_channel = guild.get_channel(panel_channel_id)
+            if isinstance(panel_channel, discord.TextChannel) and panel_id:
+                try:
+                    panel_message = await panel_channel.fetch_message(panel_id)
+                    await panel_message.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    log.info("Verification panel %s was already unavailable during cleanup", panel_id)
+            self.store.data["verification"].pop(str(guild.id), None)
+            try:
+                await self.store.save()
+            except (OSError, TypeError, ValueError):
+                self.store.data["verification"][str(guild.id)] = record
+                record["status"] = "recovery_required"
+                log.exception("Could not save completed verification cleanup for guild %s", guild.id)
+                await ctx.send("Channel permissions were restored, but the cleanup state could not be saved. Check the data file, then rerun `!remove_verification`.")
+                return
+            await ctx.send("Verification has been removed and the saved channel permissions were restored.")
 
     async def log_event(self, guild: discord.Guild, title: str, description: str,
                         color: discord.Color = PURPLE, *, actor_id: int | None = None) -> None:
@@ -1125,6 +1589,20 @@ class RAAdvanced(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
+        if not member.bot:
+            verification = self.verification_config(member.guild.id)
+            if verification and verification.get("status") in {"active", "applying"}:
+                try:
+                    unverified = member.guild.get_role(int(verification["unverified_role_id"]))
+                except (KeyError, TypeError, ValueError):
+                    unverified = None
+                if unverified is None:
+                    log.error("Unverified role is missing for active verification in guild %s", member.guild.id)
+                elif unverified not in member.roles:
+                    try:
+                        await member.add_roles(unverified, reason="Require verification for new server members")
+                    except (discord.Forbidden, discord.HTTPException):
+                        log.exception("Could not assign the unverified role to joining member %s in guild %s", member.id, member.guild.id)
         if member.bot:
             trusted = self.store.data["trusted_bots"].get(str(member.guild.id), [])
             if member.id not in trusted:
@@ -1151,6 +1629,43 @@ class RAAdvanced(commands.Cog):
             self.invite_uses[member.guild.id] = now_uses
         except (discord.Forbidden, discord.HTTPException):
             pass
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
+        guild = channel.guild
+        async with self.verification_locks[guild.id]:
+            record = self.verification_config(guild.id)
+            if not record or record.get("status") not in {"active", "applying"}:
+                return
+            try:
+                role = guild.get_role(int(record["unverified_role_id"]))
+            except (KeyError, TypeError, ValueError):
+                role = None
+            if role is None:
+                log.error("Cannot restrict new channel %s: verification role is missing in guild %s", channel.id, guild.id)
+                return
+            snapshots = record.setdefault("original_overwrites", {})
+            channel_key = str(channel.id)
+            if channel_key not in snapshots:
+                snapshots[channel_key] = serialize_role_overwrite(channel, role)
+                try:
+                    await self.store.save()
+                except (OSError, TypeError, ValueError):
+                    log.exception("Could not save original overwrite for new channel %s", channel.id)
+                    return
+            overwrite = channel.overwrites_for(role)
+            panel_channel_id = int(record.get("panel_channel_id", 0) or 0)
+            overwrite.view_channel = channel.id == panel_channel_id
+            if channel.id == panel_channel_id:
+                overwrite.read_message_history = True
+                overwrite.send_messages = False
+            try:
+                await channel.set_permissions(
+                    role, overwrite=overwrite,
+                    reason="Keep new channels hidden from unverified members",
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                log.exception("Could not restrict new channel %s from unverified members", channel.id)
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite) -> None:
@@ -1450,6 +1965,16 @@ class RAAdvanced(commands.Cog):
                     await ctx.author.send(f"{message}\nChannel: {getattr(ctx.channel, 'mention', 'unknown')}")
                 except discord.HTTPException:
                     log.exception("Could not notify the owner that Bitcoin setup failed to post")
+
+    @commands.command(name="add_verification")
+    @commands.guild_only()
+    async def add_verification(self, ctx: commands.Context) -> None:
+        await self.configure_verification(ctx)
+
+    @commands.command(name="remove_verification")
+    @commands.guild_only()
+    async def remove_verification_command(self, ctx: commands.Context) -> None:
+        await self.remove_verification(ctx)
 
     @commands.command(name="edit_bitcoin")
     @commands.guild_only()
