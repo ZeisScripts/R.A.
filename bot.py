@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -269,6 +270,9 @@ class VexiBot(commands.Bot):
         state.load()
         self.add_view(RequestView())
         await self.add_cog(RAFeatures(self))
+        # RAAdvanced uses the same key insertion path as !genkey so paid orders
+        # land in the existing Supabase keys table.
+        self.insert_sunset_key = insert_sunset_key  # type: ignore[attr-defined]
         await self.add_cog(RAAdvanced(self))
 
         # Register hybrid application commands without creating another client or listener.
@@ -1303,8 +1307,9 @@ def calculate_key_expiration(
 async def insert_sunset_key(
     tier: str,
     expiration: str,
+    payment_ref: str | None = None,
 ) -> tuple[str | None, str | None, str | None]:
-    """Insert a unique key into Supabase. Returns (key, expiry, error)."""
+    """Insert a unique key into Supabase, idempotently for paid orders."""
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
         return None, None, "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_KEY."
     parsed = urlparse(SUPABASE_URL)
@@ -1315,6 +1320,8 @@ async def insert_sunset_key(
         expires_at = calculate_key_expiration(expiration)
     except ValueError as exc:
         return None, None, str(exc)
+    if payment_ref is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", payment_ref):
+        return None, None, "The payment reference has an invalid format."
 
     endpoint = f"{SUPABASE_URL}/rest/v1/keys"
     headers = {
@@ -1327,8 +1334,41 @@ async def insert_sunset_key(
 
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            async def find_payment_key() -> tuple[str, str | None] | None:
+                if payment_ref is None:
+                    return None
+                params = {
+                    "select": "key_code,tier,expires_at",
+                    "payment_ref": f"eq.{payment_ref}",
+                    "limit": "1",
+                }
+                async with session.get(endpoint, params=params, headers=headers) as response:
+                    if response.status not in {200, 206}:
+                        response_text = (await response.text())[:350]
+                        log.error("Supabase payment-key lookup failed with HTTP %s: %s", response.status, response_text)
+                        raise RuntimeError(
+                            "Supabase payment idempotency is not configured. Add the nullable unique `payment_ref` "
+                            "column described in README.md."
+                        )
+                    rows = await response.json(content_type=None)
+                if not isinstance(rows, list) or not rows:
+                    return None
+                row = rows[0]
+                if not isinstance(row, dict) or row.get("tier") != tier or not isinstance(row.get("key_code"), str):
+                    raise RuntimeError("Supabase has a payment reference with unexpected key data; review the row manually.")
+                old_expiry = row.get("expires_at")
+                return row["key_code"], old_expiry if isinstance(old_expiry, str) else None
+
+            if payment_ref is not None:
+                try:
+                    existing = await find_payment_key()
+                except RuntimeError as exc:
+                    return None, None, str(exc)
+                if existing:
+                    return existing[0], existing[1], None
+
             # A 409 means the generated key collided with an existing unique key;
-            # generate another value rather than returning a duplicate.
+            # a matching payment_ref means this request already issued its key.
             for _ in range(5):
                 key_code = generate_sunset_key(tier)
                 payload = {
@@ -1336,10 +1376,19 @@ async def insert_sunset_key(
                     "tier": tier,
                     "expires_at": expires_at,
                 }
+                if payment_ref is not None:
+                    payload["payment_ref"] = payment_ref
                 async with session.post(endpoint, json=payload, headers=headers) as response:
                     if response.status in {200, 201, 204}:
                         return key_code, expires_at, None
                     if response.status == 409:
+                        if payment_ref is not None:
+                            try:
+                                existing = await find_payment_key()
+                            except RuntimeError as exc:
+                                return None, None, str(exc)
+                            if existing:
+                                return existing[0], existing[1], None
                         continue
                     response_text = (await response.text())[:350]
                     log.error(
@@ -1351,6 +1400,9 @@ async def insert_sunset_key(
     except (aiohttp.ClientError, asyncio.TimeoutError):
         log.exception("Could not reach Supabase while generating a key.")
         return None, None, "Could not reach Supabase. Please try again."
+    except (RuntimeError, ValueError, aiohttp.ContentTypeError) as exc:
+        log.exception("Supabase key generation failed.")
+        return None, None, str(exc)[:300]
     return None, None, "Could not generate a unique key after several attempts."
 
 

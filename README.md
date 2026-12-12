@@ -33,6 +33,11 @@ Recommended:
 | `RA_VERIFIED_ROLE_ID` | First role assigned after verification; defaults to `1580955898724225064` |
 | `RA_VERIFICATION_MEMBER_ROLE_ID` | Second role assigned after verification; defaults to `1580955998041153587` |
 | `RA_AFK_PANEL_CHANNEL_ID` | Destination channel for `!afk`; defaults to `1580583137254187190` |
+| `ELECTRUM_RPC_URL` | Optional Electrum JSON-RPC endpoint. When configured, AFK checkouts get a unique watch-only wallet address and are monitored for payment. |
+| `ELECTRUM_RPC_USERNAME` / `ELECTRUM_RPC_PASSWORD` | Electrum JSON-RPC Basic Auth credentials; both are required with `ELECTRUM_RPC_URL`. |
+| `ELECTRUM_RPC_ALLOW_INSECURE` | Defaults to `false`. Set `true` only when the endpoint uses localhost or a private Render network / secure tunnel you control. |
+| `ELECTRUM_RPC_TIMEOUT_SECONDS` | Electrum JSON-RPC timeout; defaults to 10 seconds. |
+| `RA_AFK_REQUIRED_CONFIRMATIONS` | Confirmations required before issuing a key; defaults to 1 (allowed 1–12). |
 
 Optional community channels:
 
@@ -60,6 +65,32 @@ All prefix commands are restricted by the global `OWNER_ID` check. Members can s
 - `!genkey` — DM the owner an interactive key generator, or use `/genkey` for an ephemeral panel. Select `Standard`, `Plus`, or `Premium`, then `7 Days`, `30 Days`, `90 Days`, or `Lifetime`. R.A. inserts the generated `SUNSET-STD-XXXX-XXXX`, `SUNSET-PLUS-XXXX-XXXX`, or `SUNSET-PREM-XXXX-XXXX` key into the Supabase `keys` table (`key_code`, `tier`, `expires_at`). Lifetime keys use `expires_at: null`. The owner ID is checked for both command entry and menu interactions.
 
 Configure `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Render's environment settings. The Supabase table must have `key_code`, `tier`, and nullable `expires_at` columns; make `key_code` unique. The service-role key is server-only and must never be placed in a client, message, or repository. The command requires network access to Supabase; it uses the existing `aiohttp` dependency.
+
+For automatic AFK key delivery, add a nullable unique payment reference to the existing `keys` table so retries after restarts cannot issue a second key for the same payment. Run this once in the Supabase SQL editor:
+
+```sql
+alter table public.keys add column if not exists payment_ref text;
+create unique index if not exists keys_payment_ref_uidx
+    on public.keys (payment_ref) where payment_ref is not null;
+```
+
+### Electrum-backed AFK payments
+
+The `!afk` plan amounts remain the configured prices, while each tracked checkout receives a new, unique address from an Electrum merchant wallet. The Electrum requests do not expire, which prevents Electrum from reusing an old checkout address and attributing a later payment to the wrong order. After the selected number of confirmations, R.A. creates a key in the same Supabase `keys` table and sends it to the buyer by Discord DM. Payments are linked to an AFK order in the existing `ra_advanced.json` state file. Keep that file on persistent storage, for example `/var/data/ra_advanced.json` on a Render disk.
+
+Electrum should run continuously with a **watch-only wallet** restored from the master public key (xpub) of a dedicated merchant wallet. Keep the seed/private keys only in the wallet on your protected PC. The watch-only wallet can derive receiving addresses and see payment status, but it cannot spend funds. For always-on monitoring, run the watch-only Electrum daemon as a separate Render private service in the same workspace and region as the bot, attach a persistent disk for its wallet, and connect over Render's private network. Configure the daemon to listen on its private interface (`rpchost`, for example `0.0.0.0`) and a fixed port (`rpcport`); its default RPC host is localhost, which is not reachable from the bot service. Restrict that service to Render private networking. The bot expects Electrum's authenticated JSON-RPC API; set its URL and credentials in the bot service environment. Electrum's RPC password is sent using HTTP Basic Auth, so do not expose the RPC endpoint publicly. If using HTTP between services, set `ELECTRUM_RPC_ALLOW_INSECURE=true` only for your private network. A PC-hosted daemon is also possible through a secure persistent tunnel, but the PC and daemon must stay online.
+
+Use the Electrum merchant instructions to create the protected wallet, export its master public key, restore a watch-only wallet, start the daemon, and create a test request: [Electrum merchant guide](https://electrum.readthedocs.io/en/latest/merchant.html). Configure Electrum's RPC host, port, and authenticated credentials as described in [Electrum JSON-RPC](https://electrum.readthedocs.io/en/latest/jsonrpc.html). Configure these Render environment values on the **bot service**:
+
+```text
+ELECTRUM_RPC_URL=http://<electrum-private-service-host>:<rpc-port>
+ELECTRUM_RPC_USERNAME=<electrum-rpc-user>
+ELECTRUM_RPC_PASSWORD=<electrum-rpc-password>
+ELECTRUM_RPC_ALLOW_INSECURE=true
+RA_AFK_REQUIRED_CONFIRMATIONS=1
+```
+
+Use the actual private hostname and port shown by Render; do not copy the placeholder values. The Electrum daemon must have the intended watch-only wallet loaded before the bot can create payment requests. If Electrum is not configured, `!afk` retains its existing static-address behavior and does not monitor payments or issue keys. Existing orders continue to be monitored after restart when the saved state file and Electrum wallet are persistent. A confirmed payment whose Discord DM is closed still has its generated key saved in Supabase; the bot logs that delivery failed.
 
 ### Security
 
@@ -139,7 +170,7 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 - `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
 - `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
 - `!ticket_close` — request closure of the current ticket; confirmation saves a transcript to `LOG_CHANNEL_ID` before deleting the channel.
-- `!afk` — post or refresh a persistent AFK plan panel in `RA_AFK_PANEL_CHANNEL_ID` (default channel `1580583137254187190`). Members choose a duration and tier in a private menu and then receive the matching Bitcoin address, amount, and URI privately.
+- `!afk` — post or refresh a persistent AFK plan panel in `RA_AFK_PANEL_CHANNEL_ID` (default channel `1580583137254187190`). Members choose a duration and tier privately. With Electrum configured, R.A. creates a unique payment request and DMs a Supabase key after confirmation; without it, the old static-address display remains available without automated payment handling.
 - `!add_verification` — in the chosen text channel, set up a green Verify panel and require image CAPTCHA verification for new members. The bot assigns the unverified role on join, denies that role channel visibility everywhere except this panel channel, then removes it and grants both verified roles after a correct CAPTCHA. It also applies the restriction to channels created while verification is active.
 - `!remove_verification` — restore the saved unverified-role channel overwrites and remove the panel. If cleanup reports failed channel IDs, restore the bot's Manage Channels permission and rerun the command.
 - `!setup_bitcoin` — post an owner-only setup workflow. Click its button to open a modal for a unique panel name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description.
@@ -156,9 +187,9 @@ For verification, enable the Server Members Intent in the Discord Developer Port
 
 Payment destinations accept HTTPS URLs or validated Bitcoin mainnet addresses and BIP21 `bitcoin:` URIs. Other URL schemes are rejected. HTTPS destinations use a Discord link button. For an address or Bitcoin URI, Discord does not accept `bitcoin:` as a link-button URL, so the **Buy** button returns a private, copyable Bitcoin URI; opening or handing that URI to a wallet/provider depends on the user's device. R.A. only posts the destination and does not verify payments or issue refunds.
 
-The AFK panel's 12 duration/tier combinations use the Bitcoin URIs configured in `ra_advanced.py`. It displays each exact amount and address to the selecting member. It does not monitor the blockchain, confirm purchases, grant roles, or automate subscription expiration; wallet/provider handling depends on the member's device.
+The AFK panel's 12 duration/tier combinations use the exact BTC amounts configured in `ra_advanced.py`. With Electrum configured, each checkout gets its own address from the watch-only merchant wallet and the buyer receives the generated key by DM after the required confirmations. Without Electrum configuration, the panel uses the legacy static addresses and does not monitor payments. Wallet/provider handling for opening a Bitcoin URI depends on the member's device. Subscription expiration remains encoded in the generated key's `expires_at` field; the bot does not change Discord roles automatically.
 
-Staff applications and reports are sent to `LOG_CHANNEL_ID`. Keep that channel private and restrict access to trusted staff. The JSON state file and `!ra_export` may contain sensitive staff notes and submissions; store and share them carefully.
+Staff applications and reports are sent to `LOG_CHANNEL_ID`. Keep that channel private and restrict access to trusted staff. The JSON state file can contain support data, AFK order records, Discord IDs, and issued key codes; `!ra_export` may contain staff notes and submissions. Store and share both carefully.
 
 ## What the automated detections mean
 

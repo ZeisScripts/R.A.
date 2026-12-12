@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import discord
 from PIL import Image
@@ -10,6 +11,8 @@ from ra_advanced import (
     AFK_PAYMENT_URIS,
     AFKPanelView,
     AFKSelectionView,
+    RAAdvanced,
+    afk_amount_satoshis,
     AdvancedStore,
     BitcoinAddressBuyView,
     BitcoinLinkBuyView,
@@ -127,6 +130,9 @@ class BitcoinTargetTests(unittest.TestCase):
                 self.assertGreater(float(amount), 0)
         self.assertEqual(afk_payment_details("30-day", "premium")[2], "0.00031452")
         self.assertEqual(afk_payment_details("lifetime", "premium")[2], "0.00062899")
+        self.assertEqual(afk_amount_satoshis("7-day", "standard"), 5241)
+        self.assertEqual(afk_amount_satoshis("30-day", "premium"), 31452)
+        self.assertEqual(afk_amount_satoshis("lifetime", "premium"), 62899)
 
     def test_afk_panel_persists_and_plan_selector_has_two_menus(self):
         panel = AFKPanelView(None)
@@ -155,6 +161,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["bitcoin_panels"], original["bitcoin_panels"])
             self.assertEqual(store.data["verification"], {})
             self.assertEqual(store.data["afk_panels"], {})
+            self.assertEqual(store.data["afk_orders"], {})
 
     def test_missing_panel_key_defaults_without_changing_legacy_ticket_shape(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -165,7 +172,116 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["bitcoin_panels"], {})
             self.assertEqual(store.data["verification"], {})
             self.assertEqual(store.data["afk_panels"], {})
+            self.assertEqual(store.data["afk_orders"], {})
 
+
+class AFKPaymentMonitoringTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.path = Path(self.folder.name) / "ra_advanced.json"
+        self.store = AdvancedStore(self.path)
+        self.user = type("FakeUser", (), {"send": AsyncMock()})()
+        self.bot = type("FakeBot", (), {})()
+        self.bot.insert_sunset_key = AsyncMock(return_value=("SUNSET-STD-ABCD-EFGH", None, None))
+        self.bot.get_user = lambda user_id: self.user
+        self.bot.fetch_user = AsyncMock(return_value=self.user)
+        with patch("ra_advanced.ElectrumRPC.from_env", return_value=None):
+            self.cog = RAAdvanced(self.bot)
+        self.cog.store = self.store
+
+    async def asyncTearDown(self):
+        self.folder.cleanup()
+
+    def add_order(self):
+        order = {
+            "order_id": "order-1",
+            "guild_id": 123,
+            "user_id": 456,
+            "duration": "7-day",
+            "tier": "standard",
+            "amount_sat": 5241,
+            "address": BECH32_ADDRESS,
+            "request_id": "request-1",
+            "payment_ref": "electrum:123:request-1",
+            "status": "awaiting_payment",
+        }
+        self.store.data["afk_orders"]["order-1"] = order
+        return order
+
+    async def test_checkout_creates_and_persists_unique_nonexpiring_request(self):
+        self.cog.electrum = type("FakeElectrum", (), {
+            "add_request": AsyncMock(return_value={
+                "request_id": "request-new",
+                "address": BECH32_ADDRESS,
+                "amount_sat": 5241,
+            }),
+        })()
+
+        order = await self.cog.create_afk_payment_order(123, 456, "7-day", "standard")
+
+        self.assertEqual(order["status"], "awaiting_payment")
+        self.assertEqual(order["request_id"], "request-new")
+        self.assertEqual(order["amount_sat"], 5241)
+        self.assertEqual(order["payment_uri"], f"bitcoin:{BECH32_ADDRESS}?amount=0.00005241")
+        self.cog.electrum.add_request.assert_awaited_once_with(
+            "0.00005241", f"R.A. AFK {order['order_id']}", 0,
+        )
+        self.assertTrue(self.path.exists())
+
+    async def test_confirmed_matching_request_issues_and_dms_one_key(self):
+        order = self.add_order()
+        self.cog.electrum = type("FakeElectrum", (), {
+            "list_requests": AsyncMock(return_value=[{
+                "request_id": "request-1",
+                "address": BECH32_ADDRESS,
+                "amount_sat": 5241,
+                "status": 3,
+                "confirmations": 1,
+            }]),
+        })()
+
+        await self.cog.monitor_afk_payments()
+
+        self.assertEqual(order["status"], "issued")
+        self.assertEqual(order["delivery_status"], "sent")
+        self.bot.insert_sunset_key.assert_awaited_once_with(
+            "Standard", "7 Days", "electrum:123:request-1",
+        )
+        self.user.send.assert_awaited_once()
+
+    async def test_unconfirmed_request_does_not_issue_key(self):
+        order = self.add_order()
+        self.cog.electrum = type("FakeElectrum", (), {
+            "list_requests": AsyncMock(return_value=[{
+                "request_id": "request-1",
+                "address": BECH32_ADDRESS,
+                "amount_sat": 5241,
+                "status": 7,
+                "confirmations": 0,
+            }]),
+        })()
+
+        await self.cog.monitor_afk_payments()
+
+        self.assertEqual(order["status"], "awaiting_payment")
+        self.bot.insert_sunset_key.assert_not_awaited()
+
+    async def test_mismatched_address_or_amount_requires_manual_review(self):
+        order = self.add_order()
+        self.cog.electrum = type("FakeElectrum", (), {
+            "list_requests": AsyncMock(return_value=[{
+                "request_id": "request-1",
+                "address": BECH32_ADDRESS,
+                "amount_sat": 1,
+                "status": 3,
+                "confirmations": 1,
+            }]),
+        })()
+
+        await self.cog.monitor_afk_payments()
+
+        self.assertEqual(order["status"], "manual_review")
+        self.bot.insert_sunset_key.assert_not_awaited()
 
 if __name__ == "__main__":
     unittest.main()
