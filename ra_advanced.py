@@ -784,7 +784,7 @@ def build_afk_payment_embed(
     address = urlsplit(uri).path if payment_uri else default_address
     if payment_uri:
         uri = normalize_bitcoin_uri(payment_uri)
-        duration_label = dict(AFK_DURATION_OPTIONS)[duration]
+    duration_label = dict(AFK_DURATION_OPTIONS)[duration]
     tier_label = dict(AFK_TIER_OPTIONS)[tier]
     payment_note = (
         f"This is a unique checkout address. R.A. monitors the Bitcoin blockchain and issues your SUNSET key after "
@@ -1606,7 +1606,7 @@ async def create_afk_payment_order(
             raise RuntimeError("Could not save AFK checkout state.")
         return order
 
-    async def monitor_afk_payments(self) -> None:
+async def monitor_afk_payments(self) -> None:
         if self.electrum is None:
             return
         orders = self.store.data.get("afk_orders", {})
@@ -1649,82 +1649,6 @@ async def create_afk_payment_order(
                         continue
                     confirmations = int(request.get("confirmations", 0) or 0)
                     paid_status = str(request.get("status")).casefold() == "paid"
-                    if not paid_status or confirmations < AFK_REQUIRED_CONFIRMATIONS:
-                        continue
-                    order["status"] = "issuing"
-                    order["confirmations"] = confirmations
-                    order["paid_at"] = utcnow().isoformat()
-                    await self.store.save()
-
-                if order.get("status") == "issuing":
-                    await self.issue_afk_order_key(str(order_id), order)
-                elif order.get("status") == "issued" and order.get("delivery_status") == "pending":
-                    await self.deliver_afk_order_key(str(order_id), order)
-            except (ElectrumError, ValueError, TypeError, OSError, discord.HTTPException):
-                log.exception("AFK payment order processing failed for %s", order_id)
-
-
-    async def monitor_afk_payments(self) -> None:
-        if self.electrum is None:
-            return
-        orders = self.store.data.get("afk_orders", {})
-        active = [
-            (key, value)
-            for key, value in list(orders.items())
-            if isinstance(value, dict)
-            and value.get("status") in {"awaiting_payment", "issuing"}
-        ]
-        active.extend(
-            (key, value)
-            for key, value in list(orders.items())
-            if isinstance(value, dict)
-            and value.get("status") == "issued"
-            and value.get("delivery_status") == "pending"
-        )
-        if not active:
-            return
-
-        try:
-            requests = await self.electrum.list_requests()
-        except ElectrumError:
-            now = time.monotonic()
-            if now - self.afk_monitor_last_error_at >= 300:
-                log.exception("Electrum AFK payment polling failed")
-                self.afk_monitor_last_error_at = now
-            return
-
-        by_request_id: dict[str, dict[str, Any]] = {}
-        for request in requests:
-            request_id = request.get("request_id", request.get("id"))
-            if request_id is not None:
-                by_request_id[str(request_id)] = request
-
-        for order_id, order in active:
-            try:
-                status = order.get("status")
-                if status == "awaiting_payment":
-                    request = by_request_id.get(str(order.get("request_id", "")))
-                    if request is None:
-                        continue
-                    request_id = str(request.get("request_id", request.get("id", "")))
-                    request_address = validate_bitcoin_address(str(request.get("address", "")))
-                    request_amount = int(request.get("amount_sat", request.get("amount", -1)))
-                    if (
-                        request_id != str(order.get("request_id"))
-                        or request_address != order.get("address")
-                        or request_amount != int(order.get("amount_sat", -2))
-                    ):
-                        order["status"] = "manual_review"
-                        order["review_reason"] = "Electrum request data did not match the saved order."
-                        await self.store.save()
-                        log.error("AFK order %s did not match its saved Electrum request.", order_id)
-                        continue
-                    try:
-                        confirmations = int(request.get("confirmations", 0) or 0)
-                        paid_status = request.get("status") == 3 or str(request.get("status")).casefold() == "paid"
-                    except (TypeError, ValueError):
-                        confirmations = 0
-                        paid_status = False
                     if not paid_status or confirmations < AFK_REQUIRED_CONFIRMATIONS:
                         continue
                     order["status"] = "issuing"
