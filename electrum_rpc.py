@@ -128,7 +128,7 @@ def _bech32_encode(hrp: str, witver: int, witprog: bytes) -> str:
     if bits:
         ret.append((acc << (5 - bits)) & 31)
     hrp_exp = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
-    polymod = _bech32_polymod(hrp_exp + ret +) ^ 1
+    polymod = _bech32_polymod(hrp_exp + ret + list(bytes(6))) ^ 1
     checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
     return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in (ret + checksum))
 
@@ -168,58 +168,7 @@ class ElectrumRPC:
     def derive_address(self, index: int) -> str:
         return derive_bip84_address(self.zpub, index, change=0)
 
-    async def _fetch_address_stats(
-        self, session: aiohttp.ClientSession, address: str
-    ) -> dict[str, Any]:
-        endpoints = (
-            f"https://mempool.space{address}",
-            f"https://blockstream.info{address}",
-        )
-        last_err: Exception | None = None
-        for url in endpoints:
-            try:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        if isinstance(data, dict):
-                            return data
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-                last_err = exc
-        raise ElectrumError(f"Could not query blockchain status for {address}") from last_err
-
-    async def _fetch_tip_height(self, session: aiohttp.ClientSession) -> int:
-        endpoints = (
-            "https://mempool.space",
-            "https://blockstream.info",
-        )
-        for url in endpoints:
-            try:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        text = (await resp.text()).strip()
-                        if text.isdigit():
-                            return int(text)
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                continue
-        raise ElectrumError("Could not fetch current Bitcoin block height.")
-
-    async def _fetch_address_txs(
-        self, session: aiohttp.ClientSession, address: str
-    ) -> list[dict[str, Any]]:
-        endpoints = (
-            f"https://mempool.space{address}/txs",
-            f"https://blockstream.info{address}/txs",
-        )
-        for url in endpoints:
-            try:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        if isinstance(data, list):
-                            return data
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                continue
-        return []
+    _fetch_address_stats
 
     async def check_orders(self, active_orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Check incoming satoshis & confirmations for all awaiting orders via Mempool.space."""
