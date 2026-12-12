@@ -784,14 +784,15 @@ def build_afk_payment_embed(
     address = urlsplit(uri).path if payment_uri else default_address
     if payment_uri:
         uri = normalize_bitcoin_uri(payment_uri)
-    duration_label = dict(AFK_DURATION_OPTIONS)[duration]
+        duration_label = dict(AFK_DURATION_OPTIONS)[duration]
     tier_label = dict(AFK_TIER_OPTIONS)[tier]
-        payment_note = (
+    payment_note = (
         f"This is a unique checkout address. R.A. monitors the Bitcoin blockchain and issues your SUNSET key after "
         f"{AFK_REQUIRED_CONFIRMATIONS} confirmation(s). Key delivery is sent to your Discord DMs."
         if tracked
         else "Wallet/provider handling depends on your device. This panel displays payment details; it does not detect payments or activate, renew, or expire access automatically."
     )
+
     embed = discord.Embed(
         title="Your AFK payment details",
         description="Send the exact amount below to the Bitcoin address. These details are only visible to you.",
