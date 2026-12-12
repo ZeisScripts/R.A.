@@ -357,7 +357,7 @@ class AdvancedStore:
             "known_webhooks": {}, "staff_notes": {}, "staff_submissions": [],
             "tickets": {}, "autoreplies": {}, "scheduled_messages": [], "polls": [],
             "decoy_invites": {}, "staff_duty": {}, "case_reviews": {}, "bitcoin_panels": {},
-            "verification": {}, "afk_panels": {}, "afk_orders": {},
+            "verification": {}, "afk_panels": {}, "afk_orders": {}, "afk_next_index": 0,
         }
         self.load()
 
@@ -786,8 +786,8 @@ def build_afk_payment_embed(
         uri = normalize_bitcoin_uri(payment_uri)
     duration_label = dict(AFK_DURATION_OPTIONS)[duration]
     tier_label = dict(AFK_TIER_OPTIONS)[tier]
-    payment_note = (
-        f"This is a unique checkout address. R.A. monitors Electrum and issues your SUNSET key after "
+        payment_note = (
+        f"This is a unique checkout address. R.A. monitors the Bitcoin blockchain and issues your SUNSET key after "
         f"{AFK_REQUIRED_CONFIRMATIONS} confirmation(s). Key delivery is sent to your Discord DMs."
         if tracked
         else "Wallet/provider handling depends on your device. This panel displays payment details; it does not detect payments or activate, renew, or expire access automatically."
@@ -1557,7 +1557,7 @@ class RAAdvanced(commands.Cog):
             return
         await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
 
-    async def create_afk_payment_order(
+        async def create_afk_payment_order(
         self,
         guild_id: int,
         user_id: int,
@@ -1565,26 +1565,17 @@ class RAAdvanced(commands.Cog):
         tier: str,
     ) -> dict[str, Any]:
         if self.electrum is None:
-            raise RuntimeError("Electrum is not configured.")
-        uri, _, amount_btc = afk_payment_details(duration, tier)
-        del uri
+            raise RuntimeError("Electrum zpub is not configured.")
+        _, _, amount_btc = afk_payment_details(duration, tier)
         amount_sat = afk_amount_satoshis(duration, tier)
         order_id = uuid4().hex
-        request = await self.electrum.add_request(
-            amount_btc,
-            f"R.A. AFK {order_id}",
-            0,  # Never expire: Electrum may reuse an expired request's address.
-        )
-        address = validate_bitcoin_address(request["address"])
-        if request["amount_sat"] != amount_sat:
-            raise ElectrumError("Electrum returned an amount that does not match the selected AFK plan.")
+
+        next_index = int(self.store.data.get("afk_next_index", 0) or 0)
+        address = validate_bitcoin_address(self.electrum.derive_address(next_index))
+        self.store.data["afk_next_index"] = next_index + 1
+
         payment_uri = normalize_bitcoin_uri(f"bitcoin:{address}?amount={amount_btc}")
-        request_id = str(request["request_id"])
-        if any(
-            isinstance(existing, dict) and str(existing.get("request_id", "")) == request_id
-            for existing in self.store.data["afk_orders"].values()
-        ):
-            raise ElectrumError("Electrum returned a payment request that is already assigned to an order.")
+        request_id = f"zpub-{next_index}"
 
         order = {
             "order_id": order_id,
@@ -1595,6 +1586,7 @@ class RAAdvanced(commands.Cog):
             "amount_btc": amount_btc,
             "amount_sat": amount_sat,
             "address": address,
+            "address_index": next_index,
             "payment_uri": payment_uri,
             "request_id": request_id,
             "payment_ref": f"electrum:{guild_id}:{request_id}",
@@ -1607,9 +1599,68 @@ class RAAdvanced(commands.Cog):
             await self.store.save()
         except (OSError, TypeError, ValueError):
             self.store.data["afk_orders"].pop(order_id, None)
+            self.store.data["afk_next_index"] = next_index
             log.exception("Could not save AFK order %s", order_id)
             raise RuntimeError("Could not save AFK checkout state.")
         return order
+
+    async def monitor_afk_payments(self) -> None:
+        if self.electrum is None:
+            return
+        orders = self.store.data.get("afk_orders", {})
+        awaiting = [
+            value
+            for value in list(orders.values())
+            if isinstance(value, dict) and value.get("status") == "awaiting_payment"
+        ]
+        active = [
+            (key, value)
+            for key, value in list(orders.items())
+            if isinstance(value, dict)
+            and (
+                value.get("status") in {"awaiting_payment", "issuing"}
+                or (value.get("status") == "issued" and value.get("delivery_status") == "pending")
+            )
+        ]
+        if not active:
+            return
+
+        by_request_id: dict[str, dict[str, Any]] = {}
+        if awaiting:
+            try:
+                checked = await self.electrum.check_orders(awaiting)
+                for item in checked:
+                    by_request_id[str(item.get("request_id", ""))] = item
+            except ElectrumError:
+                now = time.monotonic()
+                if now - self.afk_monitor_last_error_at >= 300:
+                    log.exception("Watch-only AFK payment polling failed")
+                    self.afk_monitor_last_error_at = now
+                return
+
+        for order_id, order in active:
+            try:
+                status = order.get("status")
+                if status == "awaiting_payment":
+                    request = by_request_id.get(str(order.get("request_id", "")))
+                    if request is None:
+                        continue
+                    confirmations = int(request.get("confirmations", 0) or 0)
+                    paid_status = str(request.get("status")).casefold() == "paid"
+                    if not paid_status or confirmations < AFK_REQUIRED_CONFIRMATIONS:
+                        continue
+                    order["status"] = "issuing"
+                    order["confirmations"] = confirmations
+                    order["paid_at"] = utcnow().isoformat()
+                    await self.store.save()
+
+                if order.get("status") == "issuing":
+                    await self.issue_afk_order_key(str(order_id), order)
+                elif order.get("status") == "issued" and order.get("delivery_status") == "pending":
+                    await self.deliver_afk_order_key(str(order_id), order)
+            except (ElectrumError, ValueError, TypeError, OSError, discord.HTTPException):
+                log.exception("AFK payment order processing failed for %s", order_id)
+
 
     async def monitor_afk_payments(self) -> None:
         if self.electrum is None:
