@@ -12,8 +12,14 @@ BIP84_ACCOUNT_ZPUB = (
 ELECTRUM_MASTER_ZPUB = (
     "zpub6jftahH18ngZwsjjDXmxbdidN8sd1AYhCUKk1U1quBfQ9BBD2mC7KxTYcoz2RYcLWZo5N9uQRmhn81Jj5yQUsyrySVf3HFzcNoeaCcjcoPD"
 )
+# m/84'/0'/1' account public key derived from the first BIP32 test vector seed.
+SECONDARY_ACCOUNT_ZPUB = (
+    "zpub6qfp6hKyMTw1n2j5CUSow5mVyY7tfhzrv3hFF4BEHrW3iiqAG1SacHEU5BbnS54TyMnS26G5aV6cL2cvehXJBwzhfvPtbVPWhAvZ4bJPhTC"
+)
 FIRST_RECEIVE_ADDRESS = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
 SECOND_RECEIVE_ADDRESS = "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+SECONDARY_FIRST_RECEIVE_ADDRESS = "bc1qcdzpkq07pnnxttu57td3nng6dhsd8kwm9qtlt5"
+SECONDARY_SECOND_RECEIVE_ADDRESS = "bc1qmnl5sanfmdnt5wrpd88kul7cg96qz42rvywydg"
 
 
 class FakeResponse:
@@ -66,6 +72,11 @@ class BIP84DerivationTests(unittest.TestCase):
         watcher = ElectrumRPC(ELECTRUM_MASTER_ZPUB)
         self.assertEqual(watcher.derive_address(0), FIRST_RECEIVE_ADDRESS)
         self.assertEqual(watcher.derive_address(1), SECOND_RECEIVE_ADDRESS)
+
+    def test_secondary_account_zpub_derives_receiving_addresses(self):
+        watcher = ElectrumRPC(SECONDARY_ACCOUNT_ZPUB)
+        self.assertEqual(watcher.derive_address(0), SECONDARY_FIRST_RECEIVE_ADDRESS)
+        self.assertEqual(watcher.derive_address(1), SECONDARY_SECOND_RECEIVE_ADDRESS)
 
     def test_requires_a_valid_mainnet_bip84_account_zpub(self):
         for invalid in ("", "xpub-not-a-zpub", BIP84_ACCOUNT_ZPUB[:-1] + "x"):
