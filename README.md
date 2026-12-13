@@ -33,10 +33,8 @@ Recommended:
 | `RA_VERIFIED_ROLE_ID` | First role assigned after verification; defaults to `1580955898724225064` |
 | `RA_VERIFICATION_MEMBER_ROLE_ID` | Second role assigned after verification; defaults to `1580955998041153587` |
 | `RA_AFK_PANEL_CHANNEL_ID` | Destination channel for `!afk`; defaults to `1580583137254187190` |
-| `ELECTRUM_RPC_URL` | Optional Electrum JSON-RPC endpoint. When configured, AFK checkouts get a unique watch-only wallet address and are monitored for payment. |
-| `ELECTRUM_RPC_USERNAME` / `ELECTRUM_RPC_PASSWORD` | Electrum JSON-RPC Basic Auth credentials; both are required with `ELECTRUM_RPC_URL`. |
-| `ELECTRUM_RPC_ALLOW_INSECURE` | Defaults to `false`. Set `true` only when the endpoint uses localhost or a private Render network / secure tunnel you control. |
-| `ELECTRUM_RPC_TIMEOUT_SECONDS` | Electrum JSON-RPC timeout; defaults to 10 seconds. |
+| `ELECTRUM_ZPUB` | Optional mainnet BIP84 account-level zpub for `m/84'/0'/0'`. When set, AFK checkouts derive unique `bc1q...` addresses and use public Bitcoin APIs to monitor payment. |
+| `RA_AFK_API_TIMEOUT_SECONDS` | Timeout for Mempool.space and Blockstream REST requests; defaults to 12 seconds. |
 | `RA_AFK_REQUIRED_CONFIRMATIONS` | Confirmations required before issuing a key; defaults to 1 (allowed 1–12). |
 
 Optional community channels:
@@ -74,23 +72,20 @@ create unique index if not exists keys_payment_ref_uidx
     on public.keys (payment_ref) where payment_ref is not null;
 ```
 
-### Electrum-backed AFK payments
+### Watch-only AFK Bitcoin payments
 
-The `!afk` plan amounts remain the configured prices, while each tracked checkout receives a new, unique address from an Electrum merchant wallet. The Electrum requests do not expire, which prevents Electrum from reusing an old checkout address and attributing a later payment to the wrong order. After the selected number of confirmations, R.A. creates a key in the same Supabase `keys` table and sends it to the buyer by Discord DM. Payments are linked to an AFK order in the existing `ra_advanced.json` state file. Keep that file on persistent storage, for example `/var/data/ra_advanced.json` on a Render disk.
+Set `ELECTRUM_ZPUB` on the bot service to a mainnet BIP84 account public key exported at `m/84'/0'/0'`. R.A. derives each checkout address as `m/84'/0'/0'/0/<index>`; it validates the zpub and first derived address when the bot starts. The zpub cannot spend funds, but anyone with it can derive the account's addresses and inspect its payment history. Keep it in Render environment settings rather than posting it in Discord.
 
-Electrum should run continuously with a **watch-only wallet** restored from the master public key (xpub) of a dedicated merchant wallet. Keep the seed/private keys only in the wallet on your protected PC. The watch-only wallet can derive receiving addresses and see payment status, but it cannot spend funds. For always-on monitoring, run the watch-only Electrum daemon as a separate Render private service in the same workspace and region as the bot, attach a persistent disk for its wallet, and connect over Render's private network. Configure the daemon to listen on its private interface (`rpchost`, for example `0.0.0.0`) and a fixed port (`rpcport`); its default RPC host is localhost, which is not reachable from the bot service. Restrict that service to Render private networking. The bot expects Electrum's authenticated JSON-RPC API; set its URL and credentials in the bot service environment. Electrum's RPC password is sent using HTTP Basic Auth, so do not expose the RPC endpoint publicly. If using HTTP between services, set `ELECTRUM_RPC_ALLOW_INSECURE=true` only for your private network. A PC-hosted daemon is also possible through a secure persistent tunnel, but the PC and daemon must stay online.
+The bot polls Mempool.space's public REST API and falls back to Blockstream when a request fails. It checks matching outputs to the order's derived address, sums satoshis received, and waits for `RA_AFK_REQUIRED_CONFIRMATIONS` before issuing the selected tier and expiration as a Supabase key. Keep the existing `ra_advanced.json` file on persistent storage so checkout indexes and outstanding orders survive restarts (for example, `/var/data/ra_advanced.json` on a Render disk). The bot does not need your Electrum application or seed phrase online.
 
-Use the Electrum merchant instructions to create the protected wallet, export its master public key, restore a watch-only wallet, start the daemon, and create a test request: [Electrum merchant guide](https://electrum.readthedocs.io/en/latest/merchant.html). Configure Electrum's RPC host, port, and authenticated credentials as described in [Electrum JSON-RPC](https://electrum.readthedocs.io/en/latest/jsonrpc.html). Configure these Render environment values on the **bot service**:
+The expected address format is defined by [BIP84](https://bitcoin.org/bip/84/); its official vector can be used to confirm that derivation produces `bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu` at index 0. Configure these Render values on the **bot service**:
 
 ```text
-ELECTRUM_RPC_URL=http://<electrum-private-service-host>:<rpc-port>
-ELECTRUM_RPC_USERNAME=<electrum-rpc-user>
-ELECTRUM_RPC_PASSWORD=<electrum-rpc-password>
-ELECTRUM_RPC_ALLOW_INSECURE=true
+ELECTRUM_ZPUB=<mainnet-bip84-account-zpub>
 RA_AFK_REQUIRED_CONFIRMATIONS=1
 ```
 
-Use the actual private hostname and port shown by Render; do not copy the placeholder values. The Electrum daemon must have the intended watch-only wallet loaded before the bot can create payment requests. If Electrum is not configured, `!afk` retains its existing static-address behavior and does not monitor payments or issue keys. Existing orders continue to be monitored after restart when the saved state file and Electrum wallet are persistent. A confirmed payment whose Discord DM is closed still has its generated key saved in Supabase; the bot logs that delivery failed.
+If `ELECTRUM_ZPUB` is not configured, `!afk` retains its existing static-address display and does not monitor payments or issue keys. Previously saved orders that do not contain a zpub-derived address index are moved to manual review; the new watcher will not guess their derivation index. A confirmed payment whose Discord DMs are closed still has its key saved in Supabase; the bot logs that delivery failed. Public API availability and rate limits can delay the next polling pass.
 
 ### Security
 

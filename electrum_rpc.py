@@ -1,4 +1,4 @@
-"""Watch-only BIP84 (zpub) address derivation and Mempool.space payment monitor."""
+"""Watch-only BIP84 address derivation and Bitcoin payment monitoring."""
 
 from __future__ import annotations
 
@@ -6,212 +6,378 @@ import asyncio
 import hashlib
 import hmac
 import os
-from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Iterable
+from urllib.parse import quote
 
 import aiohttp
 
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-
-# secp256k1 curve parameters
-_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
-_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+_BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GENERATORS = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+_ZPUB_VERSION = bytes.fromhex("04b24746")
+_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+_API_BASES = (
+    "https://mempool.space/api",
+    "https://blockstream.info/api",
+)
 
 
 class ElectrumError(RuntimeError):
-    """A watch-only wallet or blockchain API failure."""
+    """A safe error message from address derivation or payment monitoring."""
 
 
-def _b58decode_check(value: str) -> bytes:
-    num = 0
-    for ch in value:
-        idx = _BASE58_ALPHABET.find(ch)
-        if idx < 0:
-            raise ValueError("Invalid Base58 character in zpub.")
-        num = num * 58 + idx
-    raw = num.to_bytes((num.bit_length() + 7) // 8, "big") if num else b""
-    pad = len(value) - len(value.lstrip("1"))
-    full = b"\x00" * pad + raw
-    if len(full) < 5:
-        raise ValueError("zpub is too short.")
-    body, checksum = full[:-4], full[-4:]
-    if hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4] != checksum:
-        raise ValueError("Invalid zpub checksum.")
-    return body
+def _base58check_decode(value: str) -> bytes:
+    if not value or any(char not in _BASE58_ALPHABET for char in value):
+        raise ValueError("ELECTRUM_ZPUB is not a valid Base58 extended public key.")
+    number = 0
+    for char in value:
+        number = number * 58 + _BASE58_ALPHABET.index(char)
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big") if number else b""
+    raw = b"\x00" * (len(value) - len(value.lstrip("1"))) + raw
+    if len(raw) != 82:
+        raise ValueError("ELECTRUM_ZPUB must be a 78-byte extended key with a 4-byte checksum.")
+    payload, checksum = raw[:-4], raw[-4:]
+    expected = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    if not hmac.compare_digest(checksum, expected):
+        raise ValueError("ELECTRUM_ZPUB has an invalid Base58Check checksum.")
+    return payload
 
 
-def _point_add(p1: tuple[int, int] | None, p2: tuple[int, int] | None) -> tuple[int, int] | None:
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2 and (y1 + y2) % _P == 0:
+def _decode_compressed_point(data: bytes) -> tuple[int, int]:
+    if len(data) != 33 or data[0] not in (2, 3):
+        raise ValueError("ELECTRUM_ZPUB does not contain a compressed secp256k1 public key.")
+    x = int.from_bytes(data[1:], "big")
+    if x >= _SECP256K1_P:
+        raise ValueError("ELECTRUM_ZPUB contains an invalid secp256k1 public key.")
+    y_squared = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
+    y = pow(y_squared, (_SECP256K1_P + 1) // 4, _SECP256K1_P)
+    if pow(y, 2, _SECP256K1_P) != y_squared:
+        raise ValueError("ELECTRUM_ZPUB contains an invalid secp256k1 public key.")
+    if (y & 1) != (data[0] & 1):
+        y = _SECP256K1_P - y
+    return x, y
+
+
+def _encode_compressed_point(point: tuple[int, int]) -> bytes:
+    x, y = point
+    return bytes((2 | (y & 1),)) + x.to_bytes(32, "big")
+
+
+def _point_add(
+    left: tuple[int, int] | None,
+    right: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    x1, y1 = left
+    x2, y2 = right
+    if x1 == x2 and (y1 + y2) % _SECP256K1_P == 0:
         return None
-    if p1 == p2:
-        lam = (3 * x1 * x1 * pow(2 * y1, _P - 2, _P)) % _P
+    if left == right:
+        slope = (3 * x1 * x1) * pow(2 * y1, -1, _SECP256K1_P)
     else:
-        lam = ((y2 - y1) * pow(x2 - x1, _P - 2, _P)) % _P
-    x3 = (lam * lam - x1 - x2) % _P
-    y3 = (lam * (x1 - x3) - y1) % _P
-    return (x3, y3)
+        slope = (y2 - y1) * pow((x2 - x1) % _SECP256K1_P, -1, _SECP256K1_P)
+    slope %= _SECP256K1_P
+    x3 = (slope * slope - x1 - x2) % _SECP256K1_P
+    y3 = (slope * (x1 - x3) - y1) % _SECP256K1_P
+    return x3, y3
 
 
-def _point_mul(k: int, point: tuple[int, int]) -> tuple[int, int]:
-    res: tuple[int, int] | None = None
+def _point_multiply(scalar: int, point: tuple[int, int]) -> tuple[int, int] | None:
+    if scalar < 0 or scalar >= _SECP256K1_N:
+        raise ValueError("BIP32 child derivation produced an invalid scalar.")
+    result: tuple[int, int] | None = None
     addend: tuple[int, int] | None = point
-    while k:
-        if k & 1:
-            res = _point_add(res, addend)
+    while scalar:
+        if scalar & 1:
+            result = _point_add(result, addend)
         addend = _point_add(addend, addend)
-        k >>= 1
-    if res is None:
-        raise ValueError("Point at infinity.")
-    return res
+        scalar >>= 1
+    return result
 
 
-def _decompress_pubkey(comp: bytes) -> tuple[int, int]:
-    if len(comp) != 33 or comp[0] not in (2, 3):
-        raise ValueError("Invalid compressed public key in zpub.")
-    x = int.from_bytes(comp[1:], "big")
-    y_sq = (pow(x, 3, _P) + 7) % _P
-    y = pow(y_sq, (_P + 1) // 4, _P)
-    if (y % 2) != (comp[0] % 2):
-        y = _P - y
-    return (x, y)
+def _derive_public_child(
+    public_key: bytes,
+    chain_code: bytes,
+    child_index: int,
+) -> tuple[bytes, bytes]:
+    if not 0 <= child_index < 0x80000000:
+        raise ValueError("BIP84 receiving address indexes must be non-hardened.")
+    digest = hmac.new(chain_code, public_key + child_index.to_bytes(4, "big"), hashlib.sha512).digest()
+    tweak = int.from_bytes(digest[:32], "big")
+    if tweak >= _SECP256K1_N:
+        raise ValueError("BIP32 public child derivation failed; try the next address index.")
+    child_point = _point_add(_point_multiply(tweak, _SECP256K1_G), _decode_compressed_point(public_key))
+    if child_point is None:
+        raise ValueError("BIP32 public child derivation failed; try the next address index.")
+    return _encode_compressed_point(child_point), digest[32:]
 
 
-def _compress_pubkey(pt: tuple[int, int]) -> bytes:
-    prefix = b"\x02" if pt[1] % 2 == 0 else b"\x03"
-    return prefix + pt[0].to_bytes(32, "big")
+def _convert_bits(data: Iterable[int], from_bits: int, to_bits: int, *, pad: bool) -> list[int]:
+    accumulator = 0
+    bit_count = 0
+    result: list[int] = []
+    max_value = (1 << to_bits) - 1
+    for value in data:
+        if value < 0 or value >> from_bits:
+            raise ValueError("Invalid witness program while encoding a Bitcoin address.")
+        accumulator = (accumulator << from_bits) | value
+        bit_count += from_bits
+        while bit_count >= to_bits:
+            bit_count -= to_bits
+            result.append((accumulator >> bit_count) & max_value)
+    if pad:
+        if bit_count:
+            result.append((accumulator << (to_bits - bit_count)) & max_value)
+    elif bit_count >= from_bits or ((accumulator << (to_bits - bit_count)) & max_value):
+        raise ValueError("Invalid bit conversion while encoding a Bitcoin address.")
+    return result
 
 
-def _ckd_pub(parent_pub: bytes, parent_chain: bytes, index: int) -> tuple[bytes, bytes]:
-    if index >= 0x80000000:
-        raise ValueError("Cannot derive hardened child from public key.")
-    data = parent_pub + index.to_bytes(4, "big")
-    i = hmac.new(parent_chain, data, hashlib.sha512).digest()
-    il, ir = int.from_bytes(i[:32], "big"), i[32:]
-    if il >= _N:
-        raise ValueError("Derived key out of curve order.")
-    child_pt = _point_add(_point_mul(il, (_GX, _GY)), _decompress_pubkey(parent_pub))
-    if child_pt is None:
-        raise ValueError("Invalid derived public key.")
-    return _compress_pubkey(child_pt), ir
+def _bech32_polymod(values: Iterable[int]) -> int:
+    checksum = 1
+    for value in values:
+        top = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for index, generator in enumerate(_BECH32_GENERATORS):
+            if (top >> index) & 1:
+                checksum ^= generator
+    return checksum
 
 
-def _bech32_polymod(values: list[int]) -> int:
-    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
-    chk = 1
-    for v in values:
-        b = chk >> 25
-        chk = ((chk & 0x1FFFFFF) << 5) ^ v
-        for i in range(5):
-            chk ^= gen[i] if ((b >> i) & 1) else 0
-    return chk
+def _bech32_encode(hrp: str, data: list[int]) -> str:
+    if not hrp or any(ord(char) < 33 or ord(char) > 126 for char in hrp):
+        raise ValueError("Invalid Bech32 human-readable prefix.")
+    if hrp.lower() != hrp and hrp.upper() != hrp:
+        raise ValueError("Bech32 human-readable prefix cannot mix letter case.")
+    if any(value < 0 or value > 31 for value in data):
+        raise ValueError("Invalid Bech32 data value.")
+    hrp = hrp.lower()
+    hrp_exp = [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+    ret = list(data)
+    polymod = _bech32_polymod(hrp_exp + ret + [0] * 6) ^ 1
+    checksum = [(polymod >> (5 * (5 - index))) & 31 for index in range(6)]
+    return hrp + "1" + "".join(_BECH32_ALPHABET[value] for value in ret + checksum)
 
 
-def _bech32_encode(hrp: str, witver: int, witprog: bytes) -> str:
-    acc = 0
-    bits = 0
-    ret: list[int] = [witver]
-    for b in witprog:
-        acc = (acc << 8) | b
-        bits += 8
-        while bits >= 5:
-            bits -= 5
-            ret.append((acc >> bits) & 31)
-    if bits:
-        ret.append((acc << (5 - bits)) & 31)
-    hrp_exp = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
-    polymod = _bech32_polymod(hrp_exp + ret + list(bytes(6))) ^ 1
-    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
-    return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in (ret + checksum))
-
-
-def derive_bip84_address(zpub: str, index: int, change: int = 0) -> str:
-    """Derive a mainnet native SegWit bc1q... address from an Electrum zpub."""
-    raw = _b58decode_check(zpub.strip())
-    if len(raw) != 78 or raw[:4] != bytes.fromhex("04b24746"):
-        raise ValueError("ELECTRUM_ZPUB must be a valid mainnet BIP84 zpub key.")
-    chain_code = raw[13:45]
-    pub_key = raw[45:78]
-    c_pub, c_chain = _ckd_pub(pub_key, chain_code, change)
-    addr_pub, _ = _ckd_pub(c_pub, c_chain, index)
-    h160 = hashlib.new("ripemd160", hashlib.sha256(addr_pub).digest()).digest()
-    return _bech32_encode("bc", 0, h160)
+def _p2wpkh_address(compressed_public_key: bytes) -> str:
+    witness_program = hashlib.new("ripemd160", hashlib.sha256(compressed_public_key).digest()).digest()
+    data = [0] + _convert_bits(witness_program, 8, 5, pad=True)
+    return _bech32_encode("bc", data)
 
 
 class ElectrumRPC:
-    """Drop-in replacement for ElectrumRPC backed by a watch-only zpub + Mempool.space."""
+    """Derive BIP84 receiving addresses from a zpub and verify them via public APIs."""
 
     def __init__(self, zpub: str, *, timeout_seconds: float = 12) -> None:
-        # Validate zpub immediately at startup by deriving index 0
-        derive_bip84_address(zpub, 0)
         self.zpub = zpub.strip()
+        self.public_key, self.chain_code = self._parse_zpub(self.zpub)
+        if not 1 <= timeout_seconds <= 60:
+            raise ValueError("Electrum monitor timeout must be between 1 and 60 seconds.")
         self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+
+    @staticmethod
+    def _parse_zpub(zpub: str) -> tuple[bytes, bytes]:
+        payload = _base58check_decode(zpub)
+        if payload[:4] != _ZPUB_VERSION:
+            raise ValueError("ELECTRUM_ZPUB must be a mainnet BIP84 zpub (version 0x04b24746).")
+        if payload[4] != 3 or int.from_bytes(payload[9:13], "big") != 0x80000000:
+            raise ValueError("ELECTRUM_ZPUB must be the BIP84 account key at m/84'/0'/0'.")
+        public_key = payload[45:78]
+        _decode_compressed_point(public_key)
+        return public_key, payload[13:45]
 
     @classmethod
     def from_env(cls) -> "ElectrumRPC | None":
         zpub = os.getenv("ELECTRUM_ZPUB", "").strip()
         if not zpub:
             return None
-        return cls(
-            zpub,
-            timeout_seconds=float(os.getenv("ELECTRUM_RPC_TIMEOUT_SECONDS", "12")),
-        )
+        watcher = cls(zpub, timeout_seconds=float(os.getenv("RA_AFK_API_TIMEOUT_SECONDS", "12")))
+        # Fail at startup for a malformed key or a non-derivable account key.
+        watcher.derive_address(0)
+        return watcher
 
-    def derive_address(self, index: int) -> str:
-        return derive_bip84_address(self.zpub, index, change=0)
+    def derive_address(self, address_index: int) -> str:
+        if not 0 <= address_index < 0x80000000:
+            raise ValueError("AFK address index is out of range.")
+        branch_key, branch_chain = _derive_public_child(self.public_key, self.chain_code, 0)
+        receiving_key, _ = _derive_public_child(branch_key, branch_chain, address_index)
+        return _p2wpkh_address(receiving_key)
 
-    _fetch_address_stats
+    async def _get_json(self, session: aiohttp.ClientSession, url: str) -> Any:
+        try:
+            async with session.get(url) as response:
+                if response.status != 200:
+                    raise ElectrumError(f"Bitcoin API returned HTTP {response.status}.")
+                if url.endswith("/blocks/tip/height"):
+                    try:
+                        return int((await response.text()).strip())
+                    except (TypeError, ValueError) as exc:
+                        raise ElectrumError("Bitcoin API returned an invalid tip height.") from exc
+                try:
+                    return await response.json(content_type=None)
+                except (aiohttp.ContentTypeError, ValueError) as exc:
+                    raise ElectrumError("Bitcoin API returned invalid JSON.") from exc
+        except ElectrumError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise ElectrumError("Could not reach the Bitcoin payment API.") from exc
 
-    async def check_orders(self, active_orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Check incoming satoshis & confirmations for all awaiting orders via Mempool.space."""
-        if not active_orders:
-            return []
-        results: list[dict[str, Any]] = []
+    async def check_orders(self, active_orders: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Return verified payment totals and confirmation counts, keyed by order ID."""
+        orders = list(active_orders)
+        if not orders:
+            return {}
+        semaphore = asyncio.Semaphore(5)
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
-            tip_height: int | None = None
-            for order in active_orders:
-                address = str(order.get("address", "")).strip()
-                expected_sat = int(order.get("amount_sat", 0) or 0)
-                request_id = str(order.get("request_id", ""))
-                if not address or expected_sat <= 0:
-                    continue
+            async def check_one(order: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                order_id = str(order.get("order_id", ""))
+                address_index = order.get("address_index")
+                try:
+                    expected_index = int(address_index)
+                    expected_address = self.derive_address(expected_index)
+                    address = str(order.get("address", ""))
+                    expected_satoshis = int(order.get("amount_sat", 0))
+                    if address != expected_address or expected_satoshis <= 0:
+                        raise ValueError("Order address or amount does not match the derived payment request.")
+                except (TypeError, ValueError) as exc:
+                    return order_id, {
+                        "error": str(exc),
+                        "invalid_order": True,
+                        "received_sat": 0,
+                        "confirmed_sat": 0,
+                        "confirmations": 0,
+                    }
 
-                stats = await self._fetch_address_stats(session, address)
-                chain_stats = stats.get("chain_stats") or {}
-                mempool_stats = stats.get("mempool_stats") or {}
-                confirmed_funded = int(chain_stats.get("funded_txo_sum", 0) or 0)
-                unconfirmed_funded = int(mempool_stats.get("funded_txo_sum", 0) or 0)
-                total_received = confirmed_funded + unconfirmed_funded
+                async with semaphore:
+                    for api_base in _API_BASES:
+                        try:
+                            tip = await self._get_json(session, f"{api_base}/blocks/tip/height")
+                            transactions = await self._get_json(
+                                session,
+                                f"{api_base}/address/{quote(address, safe='')}/txs",
+                            )
+                            if not isinstance(tip, int) or tip < 0 or not isinstance(transactions, list):
+                                raise ElectrumError("Bitcoin API returned invalid address or tip data.")
+                            all_transactions = list(transactions)
+                            result = _summarize_address_transactions(
+                                address, expected_satoshis, tip, all_transactions, _required_confirmations(),
+                            )
+                            page = transactions
+                            # The endpoints return a bounded recent history. Walk
+                            # older confirmed pages when needed so later dust or
+                            # activity cannot hide a valid checkout payment.
+                            for _ in range(20):
+                                if result["paid"] or len(page) < 25:
+                                    break
+                                last_txid = page[-1].get("txid") if isinstance(page[-1], dict) else None
+                                if not isinstance(last_txid, str) or not last_txid:
+                                    break
+                                page = await self._get_json(
+                                    session,
+                                    f"{api_base}/address/{quote(address, safe='')}/txs/chain/{quote(last_txid, safe='')}",
+                                )
+                                if not isinstance(page, list):
+                                    raise ElectrumError("Bitcoin API returned an invalid transaction page.")
+                                known_txids = {
+                                    item.get("txid") for item in all_transactions if isinstance(item, dict)
+                                }
+                                all_transactions.extend(
+                                    item for item in page
+                                    if isinstance(item, dict) and item.get("txid") not in known_txids
+                                )
+                                result = _summarize_address_transactions(
+                                    address, expected_satoshis, tip, all_transactions, _required_confirmations(),
+                                )
+                            return order_id, result
+                        except ElectrumError:
+                            # Continue to the alternate public API, and keep the
+                            # provider's response out of user-visible messages.
+                            continue
+                    return order_id, {
+                        "error": "Both public Bitcoin payment APIs failed.",
+                        "received_sat": 0,
+                        "confirmed_sat": 0,
+                        "confirmations": 0,
+                    }
 
-                confirmations = 0
-                if confirmed_funded >= expected_sat:
-                    if tip_height is None:
-                        tip_height = await self._fetch_tip_height(session)
-                    txs = await self._fetch_address_txs(session, address)
-                    for tx in txs:
-                        status = tx.get("status") or {}
-                        if status.get("confirmed") and isinstance(status.get("block_height"), int):
-                            tx_confs = max(1, tip_height - int(status["block_height"]) + 1)
-                            confirmations = max(confirmations, tx_confs)
-                    if confirmations == 0:
-                        confirmations = 1
+            results = await asyncio.gather(*(check_one(order) for order in orders))
+        return dict(results)
 
-                results.append(
-		{
-"request_id": request_id,
-"address": address,
-"amount_sat": expected_sat,
-"received_sat": total_received,
-"confirmations": confirmations,
-"status": "paid" if total_received >= expected_sat else "pending",
-}
-)
-return results
+
+def _required_confirmations() -> int:
+    raw = os.getenv("RA_AFK_REQUIRED_CONFIRMATIONS", "1")
+    try:
+        confirmations = int(raw)
+    except ValueError as exc:
+        raise ElectrumError("RA_AFK_REQUIRED_CONFIRMATIONS must be an integer from 1 to 12.") from exc
+    if not 1 <= confirmations <= 12:
+        raise ElectrumError("RA_AFK_REQUIRED_CONFIRMATIONS must be an integer from 1 to 12.")
+    return confirmations
+
+
+def _summarize_address_transactions(
+    address: str,
+    expected_satoshis: int,
+    tip_height: int,
+    transactions: list[Any],
+    required_confirmations: int,
+) -> dict[str, Any]:
+    received_sat = 0
+    confirmed_sat = 0
+    eligible_sat = 0
+    highest_confirmations = 0
+    transaction_ids: list[str] = []
+    for transaction in transactions:
+        if not isinstance(transaction, dict):
+            continue
+        outputs = transaction.get("vout", [])
+        if not isinstance(outputs, list):
+            continue
+        received_in_transaction = 0
+        for output in outputs:
+            if not isinstance(output, dict) or output.get("scriptpubkey_address") != address:
+                continue
+            try:
+                value = int(output.get("value", 0))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                received_in_transaction += value
+        if received_in_transaction <= 0:
+            continue
+        received_sat += received_in_transaction
+        status = transaction.get("status")
+        if not isinstance(status, dict) or not status.get("confirmed"):
+            continue
+        try:
+            block_height = int(status.get("block_height", 0))
+        except (TypeError, ValueError):
+            continue
+        if block_height <= 0 or block_height > tip_height:
+            continue
+        confirmations = tip_height - block_height + 1
+        confirmed_sat += received_in_transaction
+        highest_confirmations = max(highest_confirmations, confirmations)
+        if confirmations >= required_confirmations:
+            eligible_sat += received_in_transaction
+        txid = transaction.get("txid")
+        if isinstance(txid, str) and txid and txid not in transaction_ids:
+            transaction_ids.append(txid)
+
+    return {
+        "received_sat": received_sat,
+        "confirmed_sat": confirmed_sat,
+        "eligible_sat": eligible_sat,
+        "confirmations": highest_confirmations,
+        "required_confirmations": required_confirmations,
+        "txids": transaction_ids,
+        "paid": eligible_sat >= expected_satoshis,
+    }

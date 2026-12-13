@@ -371,6 +371,21 @@ class AdvancedStore:
             for key, default in self.data.items():
                 value = saved.get(key, default)
                 self.data[key] = value if isinstance(value, type(default)) else default
+            existing_indexes = [
+                int(order["address_index"])
+                for order in self.data["afk_orders"].values()
+                if isinstance(order, dict)
+                and str(order.get("address_index", "")).isdigit()
+                and 0 <= int(order["address_index"]) < 0x80000000
+            ]
+            if existing_indexes:
+                self.data["afk_next_index"] = max(
+                    0,
+                    int(self.data["afk_next_index"]),
+                    max(existing_indexes) + 1,
+                )
+            else:
+                self.data["afk_next_index"] = max(0, int(self.data["afk_next_index"]))
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             log.exception("Could not load advanced state file %s", self.path)
             raise RuntimeError("R.A. advanced state could not be loaded; fix the JSON file before starting.") from exc
@@ -787,12 +802,11 @@ def build_afk_payment_embed(
     duration_label = dict(AFK_DURATION_OPTIONS)[duration]
     tier_label = dict(AFK_TIER_OPTIONS)[tier]
     payment_note = (
-        f"This is a unique checkout address. R.A. monitors the Bitcoin blockchain and issues your SUNSET key after "
+        f"This is a unique checkout address. R.A. monitors the Bitcoin network and issues your SUNSET key after "
         f"{AFK_REQUIRED_CONFIRMATIONS} confirmation(s). Key delivery is sent to your Discord DMs."
         if tracked
         else "Wallet/provider handling depends on your device. This panel displays payment details; it does not detect payments or activate, renew, or expire access automatically."
     )
-
     embed = discord.Embed(
         title="Your AFK payment details",
         description="Send the exact amount below to the Bitcoin address. These details are only visible to you.",
@@ -1103,6 +1117,7 @@ class RAAdvanced(commands.Cog):
         self.ticket_close_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.bitcoin_panel_lock = asyncio.Lock()
         self.afk_panel_lock = asyncio.Lock()
+        self.afk_order_lock = asyncio.Lock()
         try:
             self.electrum = ElectrumRPC.from_env()
         except (ValueError, TypeError) as exc:
@@ -1558,7 +1573,7 @@ class RAAdvanced(commands.Cog):
             return
         await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
 
-async def create_afk_payment_order(
+    async def create_afk_payment_order(
         self,
         guild_id: int,
         user_id: int,
@@ -1566,102 +1581,107 @@ async def create_afk_payment_order(
         tier: str,
     ) -> dict[str, Any]:
         if self.electrum is None:
-            raise RuntimeError("Electrum zpub is not configured.")
+            raise RuntimeError("Set ELECTRUM_ZPUB in the bot environment to enable tracked checkouts.")
         _, _, amount_btc = afk_payment_details(duration, tier)
-        # ... (all body lines indented 8 spaces, matching issue_afk_order_key below)
         amount_sat = afk_amount_satoshis(duration, tier)
-        order_id = uuid4().hex
+        async with self.afk_order_lock:
+            try:
+                address_index = int(self.store.data.get("afk_next_index", 0))
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("The saved AFK address index is invalid.") from exc
+            if address_index < 0 or address_index >= 0x80000000:
+                raise RuntimeError("The saved AFK address index is outside the BIP32 range.")
+            address = self.electrum.derive_address(address_index)
+            payment_uri = normalize_bitcoin_uri(f"bitcoin:{address}?amount={amount_btc}")
+            order_id = uuid4().hex
+            order = {
+                "order_id": order_id,
+                "guild_id": guild_id,
+                "user_id": user_id,
+                "duration": duration,
+                "tier": tier,
+                "amount_btc": amount_btc,
+                "amount_sat": amount_sat,
+                "address_index": address_index,
+                "address": address,
+                "payment_uri": payment_uri,
+                "payment_ref": f"zpub:{guild_id}:{address_index}",
+                "status": "awaiting_payment",
+                "confirmations": 0,
+                "created_at": utcnow().isoformat(),
+            }
+            previous_index = self.store.data.get("afk_next_index", 0)
+            self.store.data["afk_next_index"] = address_index + 1
+            self.store.data["afk_orders"][order_id] = order
+            try:
+                await self.store.save()
+            except (OSError, TypeError, ValueError):
+                self.store.data["afk_orders"].pop(order_id, None)
+                self.store.data["afk_next_index"] = previous_index
+                log.exception("Could not save AFK order %s", order_id)
+                raise RuntimeError("Could not save AFK checkout state.")
+            return order
 
-        next_index = int(self.store.data.get("afk_next_index", 0) or 0)
-        address = validate_bitcoin_address(self.electrum.derive_address(next_index))
-        self.store.data["afk_next_index"] = next_index + 1
-
-        payment_uri = normalize_bitcoin_uri(f"bitcoin:{address}?amount={amount_btc}")
-        request_id = f"zpub-{next_index}"
-
-        order = {
-            "order_id": order_id,
-            "guild_id": guild_id,
-            "user_id": user_id,
-            "duration": duration,
-            "tier": tier,
-            "amount_btc": amount_btc,
-            "amount_sat": amount_sat,
-            "address": address,
-            "address_index": next_index,
-            "payment_uri": payment_uri,
-            "request_id": request_id,
-            "payment_ref": f"electrum:{guild_id}:{request_id}",
-            "status": "awaiting_payment",
-            "confirmations": 0,
-            "created_at": utcnow().isoformat(),
-        }
-        self.store.data["afk_orders"][order_id] = order
-        try:
-            await self.store.save()
-        except (OSError, TypeError, ValueError):
-            self.store.data["afk_orders"].pop(order_id, None)
-            self.store.data["afk_next_index"] = next_index
-            log.exception("Could not save AFK order %s", order_id)
-            raise RuntimeError("Could not save AFK checkout state.")
-        return order
-
-async def monitor_afk_payments(self) -> None:
+    async def monitor_afk_payments(self) -> None:
         if self.electrum is None:
             return
         orders = self.store.data.get("afk_orders", {})
-        awaiting = [
-            value
-            for value in list(orders.values())
+        pending = [
+            value for value in orders.values()
             if isinstance(value, dict) and value.get("status") == "awaiting_payment"
         ]
-        active = [
-            (key, value)
-            for key, value in list(orders.items())
-            if isinstance(value, dict)
-            and (
-                value.get("status") in {"awaiting_payment", "issuing"}
-                or (value.get("status") == "issued" and value.get("delivery_status") == "pending")
-            )
-        ]
-        if not active:
+        if not pending and not any(
+            isinstance(value, dict)
+            and value.get("status") == "issued"
+            and value.get("delivery_status") == "pending"
+            for value in orders.values()
+        ):
             return
 
-        by_request_id: dict[str, dict[str, Any]] = {}
-        if awaiting:
+        if pending:
             try:
-                checked = await self.electrum.check_orders(awaiting)
-                for item in checked:
-                    by_request_id[str(item.get("request_id", ""))] = item
+                payment_status = await self.electrum.check_orders(pending)
             except ElectrumError:
                 now = time.monotonic()
                 if now - self.afk_monitor_last_error_at >= 300:
-                    log.exception("Watch-only AFK payment polling failed")
+                    log.exception("AFK Bitcoin payment polling failed against Mempool.space and Blockstream")
                     self.afk_monitor_last_error_at = now
                 return
 
-        for order_id, order in active:
-            try:
-                status = order.get("status")
-                if status == "awaiting_payment":
-                    request = by_request_id.get(str(order.get("request_id", "")))
-                    if request is None:
-                        continue
-                    confirmations = int(request.get("confirmations", 0) or 0)
-                    paid_status = str(request.get("status")).casefold() == "paid"
-                    if not paid_status or confirmations < AFK_REQUIRED_CONFIRMATIONS:
-                        continue
-                    order["status"] = "issuing"
-                    order["confirmations"] = confirmations
-                    order["paid_at"] = utcnow().isoformat()
-                    await self.store.save()
+            for order in pending:
+                order_id = str(order.get("order_id", ""))
+                status = payment_status.get(order_id)
+                if not isinstance(status, dict):
+                    continue
+                if status.get("error"):
+                    if status.get("invalid_order"):
+                        order["status"] = "manual_review"
+                        order["review_reason"] = "Saved payment address or amount did not match its zpub derivation."
+                        await self.store.save()
+                        log.error("AFK payment order %s failed address derivation verification.", order_id)
+                    else:
+                        log.warning("AFK order %s could not be checked: %s", order_id, status["error"])
+                    continue
+                if not status.get("paid"):
+                    continue
+                order["status"] = "issuing"
+                order["confirmations"] = int(status.get("confirmations", 0))
+                order["received_sat"] = int(status.get("received_sat", 0))
+                order["confirmed_sat"] = int(status.get("confirmed_sat", 0))
+                order["txids"] = status.get("txids", [])
+                order["paid_at"] = utcnow().isoformat()
+                await self.store.save()
+                await self.issue_afk_order_key(str(order.get("order_id", "")), order)
 
-                if order.get("status") == "issuing":
-                    await self.issue_afk_order_key(str(order_id), order)
-                elif order.get("status") == "issued" and order.get("delivery_status") == "pending":
-                    await self.deliver_afk_order_key(str(order_id), order)
-            except (ElectrumError, ValueError, TypeError, OSError, discord.HTTPException):
-                log.exception("AFK payment order processing failed for %s", order_id)
+        for order_id, order in list(orders.items()):
+            if isinstance(order, dict) and order.get("status") == "issuing":
+                await self.issue_afk_order_key(str(order_id), order)
+            elif (
+                isinstance(order, dict)
+                and order.get("status") == "issued"
+                and order.get("delivery_status") == "pending"
+            ):
+                await self.deliver_afk_order_key(str(order_id), order)
 
     async def issue_afk_order_key(self, order_id: str, order: dict[str, Any]) -> None:
         retry_after = float(order.get("retry_after", 0) or 0)

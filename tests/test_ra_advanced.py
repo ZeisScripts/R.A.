@@ -37,6 +37,7 @@ BASE58_ADDRESS = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
 BECH32_ADDRESS = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
 BECH32_UPPERCASE = "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"
 TAPROOT_ADDRESS = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+BIP84_SECOND_ADDRESS = "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
 
 
 class BitcoinTargetTests(unittest.TestCase):
@@ -162,6 +163,7 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["verification"], {})
             self.assertEqual(store.data["afk_panels"], {})
             self.assertEqual(store.data["afk_orders"], {})
+            self.assertEqual(store.data["afk_next_index"], 0)
 
     def test_missing_panel_key_defaults_without_changing_legacy_ticket_shape(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -173,6 +175,19 @@ class AdvancedStoreCompatibilityTests(unittest.TestCase):
             self.assertEqual(store.data["verification"], {})
             self.assertEqual(store.data["afk_panels"], {})
             self.assertEqual(store.data["afk_orders"], {})
+            self.assertEqual(store.data["afk_next_index"], 0)
+
+    def test_afk_next_index_advances_past_saved_orders(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ra_advanced.json"
+            path.write_text(json.dumps({
+                "afk_orders": {
+                    "old-order": {"address_index": 14},
+                },
+                "afk_next_index": 2,
+            }), encoding="utf-8")
+            store = AdvancedStore(path)
+            self.assertEqual(store.data["afk_next_index"], 15)
 
 
 class AFKPaymentMonitoringTests(unittest.IsolatedAsyncioTestCase):
@@ -200,44 +215,42 @@ class AFKPaymentMonitoringTests(unittest.IsolatedAsyncioTestCase):
             "duration": "7-day",
             "tier": "standard",
             "amount_sat": 5241,
+            "address_index": 0,
             "address": BECH32_ADDRESS,
-            "request_id": "request-1",
-            "payment_ref": "electrum:123:request-1",
+            "payment_ref": "zpub:123:0",
             "status": "awaiting_payment",
         }
         self.store.data["afk_orders"]["order-1"] = order
         return order
 
-    async def test_checkout_creates_and_persists_unique_nonexpiring_request(self):
+    async def test_checkout_creates_and_persists_unique_zpub_address(self):
         self.cog.electrum = type("FakeElectrum", (), {
-            "add_request": AsyncMock(return_value={
-                "request_id": "request-new",
-                "address": BECH32_ADDRESS,
-                "amount_sat": 5241,
-            }),
+            "derive_address": lambda _self, index: BECH32_ADDRESS if index == 0 else BIP84_SECOND_ADDRESS,
         })()
 
         order = await self.cog.create_afk_payment_order(123, 456, "7-day", "standard")
+        next_order = await self.cog.create_afk_payment_order(123, 456, "30-day", "premium")
 
         self.assertEqual(order["status"], "awaiting_payment")
-        self.assertEqual(order["request_id"], "request-new")
+        self.assertEqual(order["address_index"], 0)
         self.assertEqual(order["amount_sat"], 5241)
         self.assertEqual(order["payment_uri"], f"bitcoin:{BECH32_ADDRESS}?amount=0.00005241")
-        self.cog.electrum.add_request.assert_awaited_once_with(
-            "0.00005241", f"R.A. AFK {order['order_id']}", 0,
-        )
+        self.assertEqual(order["payment_ref"], "zpub:123:0")
+        self.assertEqual(next_order["address_index"], 1)
+        self.assertEqual(next_order["address"], BIP84_SECOND_ADDRESS)
+        self.assertEqual(self.store.data["afk_next_index"], 2)
         self.assertTrue(self.path.exists())
 
     async def test_confirmed_matching_request_issues_and_dms_one_key(self):
         order = self.add_order()
         self.cog.electrum = type("FakeElectrum", (), {
-            "list_requests": AsyncMock(return_value=[{
-                "request_id": "request-1",
-                "address": BECH32_ADDRESS,
-                "amount_sat": 5241,
-                "status": 3,
+            "check_orders": AsyncMock(return_value={"order-1": {
+                "paid": True,
+                "received_sat": 5241,
+                "confirmed_sat": 5241,
                 "confirmations": 1,
-            }]),
+                "txids": ["tx-1"],
+            }}),
         })()
 
         await self.cog.monitor_afk_payments()
@@ -245,20 +258,19 @@ class AFKPaymentMonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order["status"], "issued")
         self.assertEqual(order["delivery_status"], "sent")
         self.bot.insert_sunset_key.assert_awaited_once_with(
-            "Standard", "7 Days", "electrum:123:request-1",
+            "Standard", "7 Days", "zpub:123:0",
         )
         self.user.send.assert_awaited_once()
 
     async def test_unconfirmed_request_does_not_issue_key(self):
         order = self.add_order()
         self.cog.electrum = type("FakeElectrum", (), {
-            "list_requests": AsyncMock(return_value=[{
-                "request_id": "request-1",
-                "address": BECH32_ADDRESS,
-                "amount_sat": 5241,
-                "status": 7,
+            "check_orders": AsyncMock(return_value={"order-1": {
+                "paid": False,
+                "received_sat": 5241,
+                "confirmed_sat": 0,
                 "confirmations": 0,
-            }]),
+            }}),
         })()
 
         await self.cog.monitor_afk_payments()
@@ -269,13 +281,10 @@ class AFKPaymentMonitoringTests(unittest.IsolatedAsyncioTestCase):
     async def test_mismatched_address_or_amount_requires_manual_review(self):
         order = self.add_order()
         self.cog.electrum = type("FakeElectrum", (), {
-            "list_requests": AsyncMock(return_value=[{
-                "request_id": "request-1",
-                "address": BECH32_ADDRESS,
-                "amount_sat": 1,
-                "status": 3,
-                "confirmations": 1,
-            }]),
+            "check_orders": AsyncMock(return_value={"order-1": {
+                "error": "Saved payment address or amount does not match the derived payment request.",
+                "invalid_order": True,
+            }}),
         })()
 
         await self.cog.monitor_afk_payments()
