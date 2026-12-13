@@ -1074,7 +1074,7 @@ class RAFeatures(commands.Cog):
                 "!ra_webhooks; !ra_invites; !ra_decoy_invite [#channel]; !ra_bots",
                 "!staff_duty_panel; !staff_duty; !ticket_panel; !ticket_close; !staff_report_panel; !staff_application_panel",
                 "!setup_bitcoin; !edit_bitcoin <panel name> — configure or edit a named payment panel",
-                "!afk — set up or refresh the AFK tier and Bitcoin payment panel",
+                "!bitcoin_panel — set up or refresh the Bitcoin access panel (!afk remains an alias)",
                 "!add_verification; !remove_verification — set up or restore member verification and channel access",
                 "!ra_case_review ID confirmed|dismissed|revised; !ra_incident_report; !ra_export",
                 "!server_snapshot; !member_stats; !honeypot_stats; !honeypot_export",
@@ -1083,7 +1083,7 @@ class RAFeatures(commands.Cog):
         )
         embed.add_field(
             name="Configured through environment variables",
-            value="LOG_CHANNEL_ID, SUGGESTIONS_CHANNEL_ID, APPEALS_CHANNEL_ID, STARBOARD_CHANNEL_ID, BIRTHDAY_CHANNEL_ID, RA_ADVANCED_DATA_FILE, RA_STAFF_ROLE_ID, RA_TICKET_CATEGORY_ID, RA_AFK_PANEL_CHANNEL_ID",
+            value="LOG_CHANNEL_ID, SUGGESTIONS_CHANNEL_ID, APPEALS_CHANNEL_ID, STARBOARD_CHANNEL_ID, BIRTHDAY_CHANNEL_ID, RA_ADVANCED_DATA_FILE, RA_STAFF_ROLE_ID, RA_TICKET_CATEGORY_ID, RA_TICKET_PANEL_CHANNEL_ID, RA_AFK_PANEL_CHANNEL_ID",
             inline=False,
         )
         await ctx.send(embed=embed)

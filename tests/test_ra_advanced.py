@@ -12,6 +12,7 @@ from ra_advanced import (
     AFKPanelView,
     AFKSelectionView,
     RAAdvanced,
+    TICKET_PANEL_CHANNEL_ID,
     afk_amount_satoshis,
     AdvancedStore,
     BitcoinAddressBuyView,
@@ -25,6 +26,7 @@ from ra_advanced import (
     TicketPanelView,
     bitcoin_panel_slug,
     afk_payment_details,
+    build_afk_panel_embed,
     generate_captcha_code,
     generate_captcha_image,
     normalize_bitcoin_uri,
@@ -139,10 +141,16 @@ class BitcoinTargetTests(unittest.TestCase):
         panel = AFKPanelView(None)
         self.assertTrue(panel.is_persistent())
         self.assertEqual(panel.children[0].custom_id, "ra:afk:choose")
+        self.assertEqual(build_afk_panel_embed().title, "Bitcoin Access")
+        self.assertEqual(RAAdvanced.bitcoin_panel.name, "bitcoin_panel")
+        self.assertIn("afk", RAAdvanced.bitcoin_panel.aliases)
         selector = AFKSelectionView(None, 1, 2)
         self.assertEqual(len(selector.children), 2)
         self.assertEqual(len(selector.duration_select.options), 4)
         self.assertEqual(len(selector.tier_select.options), 3)
+
+    def test_ticket_panel_default_channel(self):
+        self.assertEqual(TICKET_PANEL_CHANNEL_ID, 1581544292860690632)
 
 
 class AdvancedStoreCompatibilityTests(unittest.TestCase):

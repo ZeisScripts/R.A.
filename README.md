@@ -29,10 +29,11 @@ Recommended:
 | `RA_ADVANCED_DATA_FILE` | Advanced security and management state; defaults to `ra_advanced.json` |
 | `RA_STAFF_ROLE_ID` | Staff role that can view and close private support tickets; required to open tickets |
 | `RA_TICKET_CATEGORY_ID` | Optional category ID where R.A. creates support tickets |
+| `RA_TICKET_PANEL_CHANNEL_ID` | Destination channel for `!ticket_panel`; defaults to `1581544292860690632` |
 | `RA_UNVERIFIED_ROLE_ID` | Role assigned to new members while verification is active; defaults to `1580955670780444824` |
 | `RA_VERIFIED_ROLE_ID` | First role assigned after verification; defaults to `1580955898724225064` |
 | `RA_VERIFICATION_MEMBER_ROLE_ID` | Second role assigned after verification; defaults to `1580955998041153587` |
-| `RA_AFK_PANEL_CHANNEL_ID` | Destination channel for `!afk`; defaults to `1580583137254187190` |
+| `RA_AFK_PANEL_CHANNEL_ID` | Destination channel for `!bitcoin_panel`; defaults to `1580583137254187190` |
 | `ELECTRUM_ZPUB` | Optional mainnet BIP84 account-level zpub for `m/84'/0'/0'`. When set, AFK checkouts derive unique `bc1q...` addresses and use public Bitcoin APIs to monitor payment. |
 | `RA_AFK_API_TIMEOUT_SECONDS` | Timeout for Mempool.space and Blockstream REST requests; defaults to 12 seconds. |
 | `RA_AFK_REQUIRED_CONFIRMATIONS` | Confirmations required before issuing a key; defaults to 1 (allowed 1–12). |
@@ -85,7 +86,7 @@ ELECTRUM_ZPUB=<mainnet-bip84-account-zpub>
 RA_AFK_REQUIRED_CONFIRMATIONS=1
 ```
 
-If `ELECTRUM_ZPUB` is not configured, `!afk` retains its existing static-address display and does not monitor payments or issue keys. Previously saved orders that do not contain a zpub-derived address index are moved to manual review; the new watcher will not guess their derivation index. A confirmed payment whose Discord DMs are closed still has its key saved in Supabase; the bot logs that delivery failed. Public API availability and rate limits can delay the next polling pass.
+If `ELECTRUM_ZPUB` is not configured, `!bitcoin_panel` (also available as `!afk`) retains its existing static-address display and does not monitor payments or issue keys. Previously saved orders that do not contain a zpub-derived address index are moved to manual review; the new watcher will not guess their derivation index. A confirmed payment whose Discord DMs are closed still has its key saved in Supabase; the bot logs that delivery failed. Public API availability and rate limits can delay the next polling pass.
 
 ### Security
 
@@ -163,9 +164,9 @@ Webhook Guard, role/channel tamper monitoring, unknown-bot alerts, invite create
 - `!staff_duty_panel` — post a button for approved staff to toggle on/off duty.
 - `!staff_duty` — list members currently marked on duty.
 - `!staffnote @member note` / `!staffnotes @member` — save and review internal staff notes.
-- `!ticket_panel` — post a panel that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
+- `!ticket_panel` — post a panel in `RA_TICKET_PANEL_CHANNEL_ID` (default channel `1581544292860690632`) that creates private support channels. The opener and the configured `RA_STAFF_ROLE_ID` can close tickets with the close button.
 - `!ticket_close` — request closure of the current ticket; confirmation saves a transcript to `LOG_CHANNEL_ID` before deleting the channel.
-- `!afk` — post or refresh a persistent AFK plan panel in `RA_AFK_PANEL_CHANNEL_ID` (default channel `1580583137254187190`). Members choose a duration and tier privately. With Electrum configured, R.A. creates a unique payment request and DMs a Supabase key after confirmation; without it, the old static-address display remains available without automated payment handling.
+- `!bitcoin_panel` — post or refresh the persistent Bitcoin Access plan panel in `RA_AFK_PANEL_CHANNEL_ID` (default channel `1580583137254187190`). `!afk` remains an alias. Members choose a duration and tier privately. With `ELECTRUM_ZPUB` configured, R.A. derives a unique address and DMs a Supabase key after confirmation; otherwise it displays the static payment address without automated payment handling.
 - `!add_verification` — in the chosen text channel, set up a green Verify panel and require image CAPTCHA verification for new members. The bot assigns the unverified role on join, denies that role channel visibility everywhere except this panel channel, then removes it and grants both verified roles after a correct CAPTCHA. It also applies the restriction to channels created while verification is active.
 - `!remove_verification` — restore the saved unverified-role channel overwrites and remove the panel. If cleanup reports failed channel IDs, restore the bot's Manage Channels permission and rerun the command.
 - `!setup_bitcoin` — post an owner-only setup workflow. Click its button to open a modal for a unique panel name, HTTPS payment URL or Bitcoin address/URI, display price, and optional title and description.

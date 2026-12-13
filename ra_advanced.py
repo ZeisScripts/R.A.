@@ -29,6 +29,7 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
 STAFF_ROLE_ID = int(os.getenv("RA_STAFF_ROLE_ID", "0") or "0")
 TICKET_CATEGORY_ID = int(os.getenv("RA_TICKET_CATEGORY_ID", "0") or "0")
+TICKET_PANEL_CHANNEL_ID = int(os.getenv("RA_TICKET_PANEL_CHANNEL_ID", "1581544292860690632") or "0")
 UNVERIFIED_ROLE_ID = int(os.getenv("RA_UNVERIFIED_ROLE_ID", "1580955670780444824") or "0")
 VERIFIED_ROLE_ID = int(os.getenv("RA_VERIFIED_ROLE_ID", "1580955898724225064") or "0")
 VERIFICATION_MEMBER_ROLE_ID = int(os.getenv("RA_VERIFICATION_MEMBER_ROLE_ID", "1580955998041153587") or "0")
@@ -761,7 +762,7 @@ class BitcoinLinkBuyView(discord.ui.View):
 
 def build_afk_panel_embed() -> discord.Embed:
     embed = discord.Embed(
-        title="✦ AFK Access ✦",
+        title="Bitcoin Access",
         description=(
             "Choose the access duration and tier that fit you. Your payment details are shown privately "
             "after you select both options."
@@ -835,7 +836,7 @@ class AFKPanelView(discord.ui.View):
         message = interaction.message
         panel = self.cog.store.data["afk_panels"].get(str(guild.id)) if guild else None
         if guild is None or message is None or not isinstance(panel, dict) or int(panel.get("message_id", 0)) != message.id:
-            await interaction.response.send_message("This AFK panel is no longer active. Ask the server owner to run `!afk` again.", ephemeral=True)
+            await interaction.response.send_message("This Bitcoin panel is no longer active. Ask the server owner to run `!bitcoin_panel` again.", ephemeral=True)
             return
         await interaction.response.send_message(
             embed=build_afk_selection_embed(),
@@ -1468,35 +1469,35 @@ class RAAdvanced(commands.Cog):
 
     async def _setup_afk_panel_locked(self, ctx: commands.Context) -> None:
         if ctx.guild is None:
-            await ctx.send("Run `!afk` inside the server that owns the AFK panel channel.")
+            await ctx.send("Run `!bitcoin_panel` inside the server that owns the Bitcoin panel channel.")
             return
         if not AFK_PANEL_CHANNEL_ID:
-            await ctx.send("The AFK panel channel is not configured. Set `RA_AFK_PANEL_CHANNEL_ID` and restart the bot.")
+            await ctx.send("The Bitcoin panel channel is not configured. Set `RA_AFK_PANEL_CHANNEL_ID` and restart the bot.")
             return
         target = self.bot.get_channel(AFK_PANEL_CHANNEL_ID)
         if target is None:
             try:
                 target = await self.bot.fetch_channel(AFK_PANEL_CHANNEL_ID)
             except discord.NotFound:
-                await ctx.send(f"The configured AFK panel channel `{AFK_PANEL_CHANNEL_ID}` was not found.")
+                await ctx.send(f"The configured Bitcoin panel channel `{AFK_PANEL_CHANNEL_ID}` was not found.")
                 return
             except discord.Forbidden:
-                await ctx.send("R.A. cannot access the configured AFK panel channel. Check View Channel permissions.")
+                await ctx.send("R.A. cannot access the configured Bitcoin panel channel. Check View Channel permissions.")
                 return
             except discord.HTTPException:
-                log.exception("Could not fetch AFK panel channel %s", AFK_PANEL_CHANNEL_ID)
-                await ctx.send("Discord could not load the AFK panel channel. Please try again later.")
+                log.exception("Could not fetch Bitcoin panel channel %s", AFK_PANEL_CHANNEL_ID)
+                await ctx.send("Discord could not load the Bitcoin panel channel. Please try again later.")
                 return
         if not isinstance(target, discord.TextChannel):
-            await ctx.send("The configured AFK panel channel must be a server text channel.")
+            await ctx.send("The configured Bitcoin panel channel must be a server text channel.")
             return
         if target.guild.id != ctx.guild.id:
-            await ctx.send("Run `!afk` in the same server as the configured AFK panel channel.")
+            await ctx.send("Run `!bitcoin_panel` in the same server as the configured Bitcoin panel channel.")
             return
         me = target.guild.me
         permissions = target.permissions_for(me) if me else None
         if permissions is None or not permissions.view_channel or not permissions.send_messages or not permissions.embed_links:
-            await ctx.send("R.A. needs View Channel, Send Messages, and Embed Links in the AFK panel channel.")
+            await ctx.send("R.A. needs View Channel, Send Messages, and Embed Links in the Bitcoin panel channel.")
             return
 
         guild_key = str(target.guild.id)
@@ -1515,24 +1516,24 @@ class RAAdvanced(commands.Cog):
                 except discord.NotFound:
                     existing_message = None
                 except discord.Forbidden:
-                    await ctx.send("R.A. cannot read the saved AFK panel message. Enable Read Message History in the panel channel.")
+                    await ctx.send("R.A. cannot read the saved Bitcoin panel message. Enable Read Message History in the panel channel.")
                     return
                 except discord.HTTPException:
-                    log.exception("Could not fetch saved AFK panel message %s", old_message_id)
-                    await ctx.send("Discord could not load the saved AFK panel. Please try again later.")
+                    log.exception("Could not fetch saved Bitcoin panel message %s", old_message_id)
+                    await ctx.send("Discord could not load the saved Bitcoin panel. Please try again later.")
                     return
 
         if existing_message is not None:
             try:
                 await existing_message.edit(embed=build_afk_panel_embed(), view=AFKPanelView(self))
             except discord.Forbidden:
-                await ctx.send("R.A. cannot update the saved AFK panel. Check its channel permissions.")
+                await ctx.send("R.A. cannot update the saved Bitcoin panel. Check its channel permissions.")
                 return
             except discord.HTTPException:
-                log.exception("Could not update AFK panel message %s", existing_message.id)
-                await ctx.send("Discord could not update the AFK panel. Please try again later.")
+                log.exception("Could not update Bitcoin panel message %s", existing_message.id)
+                await ctx.send("Discord could not update the Bitcoin panel. Please try again later.")
                 return
-            await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
+            await ctx.send(f"The Bitcoin Access panel is ready in {target.mention}.")
             return
 
         try:
@@ -1542,11 +1543,11 @@ class RAAdvanced(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.Forbidden:
-            await ctx.send("R.A. cannot post in the AFK panel channel. Check View Channel, Send Messages, and Embed Links permissions.")
+            await ctx.send("R.A. cannot post in the Bitcoin panel channel. Check View Channel, Send Messages, and Embed Links permissions.")
             return
         except discord.HTTPException:
-            log.exception("Could not post AFK panel in channel %s", target.id)
-            await ctx.send("Discord could not post the AFK panel. Please try again later.")
+            log.exception("Could not post Bitcoin panel in channel %s", target.id)
+            await ctx.send("Discord could not post the Bitcoin panel. Please try again later.")
             return
         panels[guild_key] = {
             "guild_id": target.guild.id,
@@ -1571,7 +1572,7 @@ class RAAdvanced(commands.Cog):
                    else "Delete the untracked panel manually and check the bot data file.")
             )
             return
-        await ctx.send(f"The AFK plan panel is ready in {target.mention}.")
+        await ctx.send(f"The Bitcoin Access panel is ready in {target.mention}.")
 
     async def create_afk_payment_order(
         self,
@@ -2470,10 +2471,52 @@ class RAAdvanced(commands.Cog):
     @commands.command(name="ticket_panel")
     @commands.guild_only()
     async def ticket_panel(self, ctx: commands.Context) -> None:
-        await ctx.send(
-            embed=make_embed("Support Tickets", "Open one private support channel with the server team. The requester and configured staff role can see it. Closing saves a transcript to the configured log channel first."),
-            view=TicketPanelView(self),
-        )
+        guild = ctx.guild
+        if guild is None:
+            await ctx.send("Run `!ticket_panel` inside the server that owns the ticket panel channel.")
+            return
+        if not TICKET_PANEL_CHANNEL_ID:
+            await ctx.send("The ticket panel channel is not configured. Set `RA_TICKET_PANEL_CHANNEL_ID` and restart the bot.")
+            return
+        target = self.bot.get_channel(TICKET_PANEL_CHANNEL_ID)
+        if target is None:
+            try:
+                target = await self.bot.fetch_channel(TICKET_PANEL_CHANNEL_ID)
+            except discord.NotFound:
+                await ctx.send(f"The configured ticket panel channel `{TICKET_PANEL_CHANNEL_ID}` was not found.")
+                return
+            except discord.Forbidden:
+                await ctx.send("R.A. cannot access the configured ticket panel channel. Check View Channel permissions.")
+                return
+            except discord.HTTPException:
+                log.exception("Could not fetch ticket panel channel %s", TICKET_PANEL_CHANNEL_ID)
+                await ctx.send("Discord could not load the ticket panel channel. Please try again later.")
+                return
+        if not isinstance(target, discord.TextChannel):
+            await ctx.send("The configured ticket panel channel must be a server text channel.")
+            return
+        if target.guild.id != guild.id:
+            await ctx.send("Run `!ticket_panel` in the same server as the configured ticket panel channel.")
+            return
+        me = target.guild.me
+        permissions = target.permissions_for(me) if me else None
+        if permissions is None or not permissions.view_channel or not permissions.send_messages or not permissions.embed_links:
+            await ctx.send("R.A. needs View Channel, Send Messages, and Embed Links in the ticket panel channel.")
+            return
+        try:
+            await target.send(
+                embed=make_embed("Support Tickets", "Open one private support channel with the server team. The requester and configured staff role can see it. Closing saves a transcript to the configured log channel first."),
+                view=TicketPanelView(self),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.Forbidden:
+            await ctx.send("R.A. cannot post in the ticket panel channel. Check its channel permissions.")
+            return
+        except discord.HTTPException:
+            log.exception("Could not post ticket panel in channel %s", target.id)
+            await ctx.send("Discord could not post the ticket panel. Please try again later.")
+            return
+        await ctx.send(f"The support ticket panel is ready in {target.mention}.")
 
     @commands.command(name="ticket_close")
     @commands.guild_only()
@@ -2530,9 +2573,9 @@ class RAAdvanced(commands.Cog):
     async def add_verification(self, ctx: commands.Context) -> None:
         await self.configure_verification(ctx)
 
-    @commands.command(name="afk")
+    @commands.command(name="bitcoin_panel", aliases=["afk"])
     @commands.guild_only()
-    async def afk(self, ctx: commands.Context) -> None:
+    async def bitcoin_panel(self, ctx: commands.Context) -> None:
         await self.setup_afk_panel(ctx)
 
     @commands.command(name="remove_verification")
