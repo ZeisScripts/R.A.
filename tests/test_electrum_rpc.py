@@ -8,6 +8,10 @@ from electrum_rpc import ElectrumError, ElectrumRPC, _bech32_encode, _bech32_pol
 BIP84_ACCOUNT_ZPUB = (
     "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
 )
+# A depth-0 zpub fixture with zero parent fingerprint and child number.
+ELECTRUM_MASTER_ZPUB = (
+    "zpub6jftahH18ngZwsjjDXmxbdidN8sd1AYhCUKk1U1quBfQ9BBD2mC7KxTYcoz2RYcLWZo5N9uQRmhn81Jj5yQUsyrySVf3HFzcNoeaCcjcoPD"
+)
 FIRST_RECEIVE_ADDRESS = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
 SECOND_RECEIVE_ADDRESS = "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
 
@@ -55,6 +59,11 @@ class FakeSession:
 class BIP84DerivationTests(unittest.TestCase):
     def test_derives_official_bip84_receiving_address_vectors(self):
         watcher = ElectrumRPC(BIP84_ACCOUNT_ZPUB)
+        self.assertEqual(watcher.derive_address(0), FIRST_RECEIVE_ADDRESS)
+        self.assertEqual(watcher.derive_address(1), SECOND_RECEIVE_ADDRESS)
+
+    def test_depth_zero_electrum_master_zpub_derives_receiving_addresses(self):
+        watcher = ElectrumRPC(ELECTRUM_MASTER_ZPUB)
         self.assertEqual(watcher.derive_address(0), FIRST_RECEIVE_ADDRESS)
         self.assertEqual(watcher.derive_address(1), SECOND_RECEIVE_ADDRESS)
 

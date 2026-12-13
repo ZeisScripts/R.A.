@@ -188,8 +188,12 @@ class ElectrumRPC:
         payload = _base58check_decode(zpub)
         if payload[:4] != _ZPUB_VERSION:
             raise ValueError("ELECTRUM_ZPUB must be a mainnet BIP84 zpub (version 0x04b24746).")
-        if payload[4] != 3 or int.from_bytes(payload[9:13], "big") != 0x80000000:
-            raise ValueError("ELECTRUM_ZPUB must be the BIP84 account key at m/84'/0'/0'.")
+        depth = payload[4]
+        child_number = int.from_bytes(payload[9:13], "big")
+        if depth not in (0, 3) or (depth == 3 and child_number != 0x80000000):
+            raise ValueError(
+                "ELECTRUM_ZPUB must be a depth-0 Electrum master key or the BIP84 account key at m/84'/0'/0'."
+            )
         public_key = payload[45:78]
         _decode_compressed_point(public_key)
         return public_key, payload[13:45]
